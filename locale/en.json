@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Comm",
+    "description": "Every Session's composer gains an entry that reads the Session's developed system link, lets you compose a prompt and inject it into a chosen Session, and injects this Session's context into a chosen Session as a native DSH @session reference."
+  }
+}

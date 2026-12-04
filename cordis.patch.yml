@@ -1,0 +1,3 @@
+- insert:
+    - id: session-comm
+      name: '@local/session-comm'
