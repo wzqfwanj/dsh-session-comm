@@ -1,25 +1,9 @@
 {
   "name": "@local/session-comm",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "license": "MIT",
-  "author": "wzqfwanj",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/wzqfwanj/dsh-session-comm.git"
-  },
-  "homepage": "https://github.com/wzqfwanj/dsh-session-comm#readme",
-  "bugs": {
-    "url": "https://github.com/wzqfwanj/dsh-session-comm/issues"
-  },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "session"
-  ],
-  "description": "Every Session's composer gains a 会话通信 entry: read the Session's developed system link, create a prompt, inject it into any chosen Session to execute, and inject this Session's context as a native DSH @session reference.",
+  "description": "Every Session's composer gains a 会话通信 entry: read the Session's developed system link, create prompts, inject them into any chosen Session, inject this Session's context as a native DSH @session reference, and expose three Session tools (list / ensure / send) with task-family routing to the current Session through a switch.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -31,7 +15,8 @@
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "session-comm.config.example.json"
   ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

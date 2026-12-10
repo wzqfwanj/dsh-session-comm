@@ -64,7 +64,7 @@ const mod = factory((id) => {
 });
 
 assert.equal(typeof mod.apply, 'function', 'plugin exports apply');
-assert.deepEqual(mod.inject.slice().sort(), ['locale', 'remote', 'remote.session', 'sessions', 'slots'].sort());
+assert.deepEqual(mod.inject.slice().sort(), ['locale', 'remote', 'remote.commands', 'remote.session', 'sessions', 'slots'].sort());
 
 const {
   extractLatestUrl,
@@ -264,11 +264,20 @@ const Panel = registered[1].component;
 
 // --- Remote operation paths with a fake Client context --------------------
 const promptCalls = [];
+const commandCalls = [];
 const opCtx = {
   effect: () => () => {},
   locale: { register: () => () => {}, getLocale: () => ({ active: 'zh', locales: [], revision: 1 }) },
   slots: { inject: () => () => {}, register: () => () => {} },
   remote: {
+    commands: {
+      execute: async (sessionId, line) => {
+        commandCalls.push({ sessionId, line });
+        const normalized = String(line || '').trim();
+        const text = normalized.endsWith(' on') ? 'sessioncomm:on' : normalized.endsWith(' off') ? 'sessioncomm:off' : 'sessioncomm:off';
+        return { ok: true, value: { commandId: 'cmd-1', result: { kind: 'success', text } } };
+      },
+    },
     session: {
       list: async () => ({
         ok: true,
@@ -522,6 +531,30 @@ assert.equal(typeof dialogElement.type, 'function', 'panel renders the dialog co
 const panelHandle = mount(dialogElement.type, dialogElement.props);
 let dialogTree = await panelHandle.render();
 
+// --- Session-tools switch (client ← /sessioncomm command) -------------------
+const toolsCheckbox = findNode(dialogTree, (node) => node.type === 'input' && node.props['data-session-comm-tools'] !== undefined);
+assert.ok(toolsCheckbox, 'Session-tools switch rendered');
+assert.equal(toolsCheckbox.props.checked, false, 'Session tools start disabled');
+assert.ok(
+  commandCalls.some((call) => call.sessionId === 's1' && call.line === '/sessioncomm status'),
+  'panel syncs the switch from the Host command',
+);
+toolsCheckbox.props.onChange({ target: { checked: true } });
+await new Promise((resolve) => setTimeout(resolve, 0));
+dialogTree = await panelHandle.render();
+assert.ok(commandCalls.some((call) => call.line === '/sessioncomm on'), 'turning the switch on calls /sessioncomm on');
+assert.equal(
+  findNode(dialogTree, (node) => node.type === 'input' && node.props['data-session-comm-tools'] !== undefined).props.checked,
+  true,
+  'switch reflects the enabled Host state',
+);
+// switch off again
+const toolsOnCheckbox = findNode(dialogTree, (node) => node.type === 'input' && node.props['data-session-comm-tools'] !== undefined);
+toolsOnCheckbox.props.onChange({ target: { checked: false } });
+await new Promise((resolve) => setTimeout(resolve, 0));
+dialogTree = await panelHandle.render();
+assert.ok(commandCalls.some((call) => call.line === '/sessioncomm off'), 'turning the switch off calls /sessioncomm off');
+
 const linkInput = findNode(dialogTree, (node) => node.type === 'input' && node.props.placeholder === 'https://…');
 assert.ok(linkInput, 'system link input rendered');
 assert.equal(linkInput.props.value, 'https://app.acme.com', 'best-scoring public system link auto-filled');
@@ -539,7 +572,19 @@ pickerTrigger.props.onClick();
 dialogTree = await panelHandle.render();
 
 const pickerRows = collectNodes(dialogTree, (node) => node.type === 'button' && node.props['data-session-comm-target'] !== undefined);
-assert.deepEqual(pickerRows.map((row) => row.props['data-session-comm-target']).sort(), ['s1', 's2'], 'only injectable Sessions listed');
+assert.deepEqual(
+  pickerRows.map((row) => row.props['data-session-comm-target']).sort(),
+  ['s1', 's2', 's4'],
+  'every injectable Session is listed, including cold ones (agentAvailable=false)',
+);
+assert.ok(
+  pickerRows.some((row) => row.props['data-session-comm-target'] === 's4'),
+  'a cold Session is still offered as a target',
+);
+assert.ok(
+  !pickerRows.some((row) => row.props['data-session-comm-target'] === 's3'),
+  'subagent-owned Sessions are excluded',
+);
 const s1Row = pickerRows.find((row) => row.props['data-session-comm-target'] === 's1');
 assert.ok(textOf(s1Row).includes('官网工作区 / 官网开发'), 'row shows the full "Workspace / Session" label');
 assert.ok(textOf(s1Row).includes('（当前会话）'), 'row keeps the current-Session tag');

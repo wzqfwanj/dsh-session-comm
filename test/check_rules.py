@@ -106,6 +106,30 @@ check(os.path.getsize(os.path.join(BASE, "icon.svg")) <= 256 * 1024, "icon under
 # --- host half ------------------------------------------------------------
 index_src = read("index.js")
 check("export function apply" in index_src, "host half exports apply")
+check("controller.prompt(request, promptSignalOf(exec.signal))" in index_src, "prompt passes an AbortSignal, not a source object")
+check("loadToolState" in index_src and "saveToolState" in index_src, "switch state is persisted across reloads")
+check("disabledSessionIds" in index_src, "explicit switch-off overrides are persisted (default-on semantics)")
+
+# --- source encoding (Chinese messages must stay readable) ----------------
+MOJIBAKE = ["浼氳瘽", "鍙傛暟", "锛", "銆", "闃叉", "锛?"]
+
+
+def check_encoding(name):
+    raw = open(os.path.join(BASE, name), "rb").read()
+    check(not raw.startswith(b"\xef\xbb\xbf"), f"{name} has no UTF-8 BOM")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        check(False, f"{name} is valid UTF-8")
+        return
+    check("\ufffd" not in text, f"{name} contains no U+FFFD replacement characters")
+    for bad in MOJIBAKE:
+        check(bad not in text, f"{name} has no mojibake sequence {bad!r}")
+
+
+check_encoding("index.js")
+check_encoding("client.js")
+check_encoding("README.md")
 
 print()
 if failures:

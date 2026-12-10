@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Comm",
-    "description": "Every Session's composer gains an entry that reads the Session's developed system link, lets you compose a prompt and inject it into a chosen Session, and injects this Session's context into a chosen Session as a native DSH @session reference."
+    "description": "Every Session's composer gains an entry: detect the Session's system link, compose a prompt and inject it into a chosen Session, inject this Session's context as a native DSH @session reference, and use the Session tools (list / ensure / send / delete) that are on by default, with task-family routing and orphan/test-session cleanup by archive or permanent delete."
   }
 }

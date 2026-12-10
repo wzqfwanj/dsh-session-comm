@@ -1,0 +1,701 @@
+/**
+ * Host-half smoke test: tool definitions, per-step gating, the toggle command,
+ * durable switch state, the session catalog, and message injection against fake
+ * Host services.
+ */
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// The plugin reads DSH_HOME at import time; point it at a throwaway directory.
+const TEMP_HOME = mkdtempSync(join(tmpdir(), 'dsh-session-comm-test-'));
+process.env.DSH_HOME = TEMP_HOME;
+const STATE_FILE = join(TEMP_HOME, 'session-comm', 'tools-enabled.json');
+
+const { apply, inject } = await import(new URL('../index.js', import.meta.url).href);
+
+const LIST_TOOL = 'session_comm_list';
+const ENSURE_TOOL = 'session_comm_ensure';
+const SEND_TOOL = 'session_comm_send';
+const DELETE_TOOL = 'session_comm_delete';
+
+/** Minimal structural validation of the declared tool output schema. */
+function validateAgainstSchema(schema, value, path = 'value') {
+  const problems = [];
+  if (schema.type === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return [`${path} is not an object`];
+    const properties = schema.properties || {};
+    for (const key of Object.keys(value)) {
+      if (properties[key] === undefined) {
+        if (schema.additionalProperties === false) problems.push(`${path}.${key} is not a declared property`);
+      } else {
+        problems.push(...validateAgainstSchema(properties[key], value[key], `${path}.${key}`));
+      }
+    }
+    for (const key of schema.required || []) if (!(key in value)) problems.push(`${path}.${key} is required`);
+  } else if (schema.type === 'array') {
+    if (!Array.isArray(value)) return [`${path} is not an array`];
+    value.forEach((item, index) => problems.push(...validateAgainstSchema(schema.items || {}, item, `${path}[${index}]`)));
+  } else if (schema.type === 'string') {
+    if (typeof value !== 'string') problems.push(`${path} is not a string`);
+  } else if (schema.type === 'integer') {
+    if (!Number.isInteger(value)) problems.push(`${path} is not an integer`);
+  } else if (schema.type === 'boolean') {
+    if (typeof value !== 'boolean') problems.push(`${path} is not a boolean`);
+  }
+  return problems;
+}
+
+const catalogItems = [
+  { sessionId: 's1', cwd: 'C:\\w1', updatedAt: 30, running: true, blank: false, projections: { values: { title: '开发' } } },
+  { sessionId: 's2', cwd: 'C:\\w1', updatedAt: 20, running: false, blank: false, projections: { values: { title: '部署' } } },
+  { sessionId: 'sub', cwd: 'C:\\w1', updatedAt: 10, running: false, blank: false, origin: 'subagent' },
+  { sessionId: 'blank1', cwd: 'C:\\w1', updatedAt: 5, running: false, blank: true },
+  { sessionId: 'arch1', cwd: 'C:\\w1', updatedAt: 15, running: false, blank: false, projections: { values: { title: '旧会话' } } },
+];
+
+/** Build one fake Host context with fresh registries and call log. */
+function createHost(options = {}) {
+  const tools = [];
+  const commands = [];
+  const promptCalls = [];
+  const listeners = new Map();
+  const liveAgents = [];
+  const scopedRegistered = [];
+  const scopedDisposed = [];
+  const sessionState = { cursor: 100, running: true, active: true, queue: null, pendingInput: [] };
+  const sessionEvents = { records: [] };
+  const createCalls = [];
+  const renameCalls = [];
+  const archivedSessionIds = ['arch1'];
+  const workspaces = [
+    {
+      id: 'w1',
+      title: '工作区A',
+      path: 'C:\\w1',
+      sessionIds: ['s1', 's2', 'arch1'],
+      attachSession(id) {
+        if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+      },
+    },
+    {
+      id: 'w-generic',
+      title: '通用',
+      path: TEMP_HOME,
+      sessionIds: [],
+      attachSession(id) {
+        if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+      },
+    },
+  ];
+  const findItem = (sessionId) => catalogItems.find((item) => item.sessionId === sessionId);
+  const makeAgent = (id) => ({
+    id,
+    ctx: {
+      tools: {
+        register(definition) {
+          scopedRegistered.push({ sessionId: String(id), name: definition.name });
+          return () => {
+            scopedDisposed.push({ sessionId: String(id), name: definition.name });
+          };
+        },
+      },
+    },
+  });
+  for (const id of options.agentIds ?? []) liveAgents.push(makeAgent(id));
+  const services = {
+    sessionController: {
+      list: async () => ({ items: catalogItems }),
+      prompt: async (request, signal) => {
+        promptCalls.push({ request, signal });
+        return { accepted: true };
+      },
+      state: async () => sessionState,
+      events: async () => sessionEvents,
+      cancel: async () => ({ accepted: true }),
+      wait: async () => ({ reason: 'idle', state: sessionState }),
+      sessionState,
+      sessionEvents,
+      create: async (request) => {
+        createCalls.push(request);
+        const workspace = request.workspaceId === undefined ? undefined : workspaces.find((entry) => String(entry.id) === String(request.workspaceId));
+        const cwd = workspace !== undefined ? workspace.path : request.cwd;
+        const sessionId = 'created-' + createCalls.length;
+        catalogItems.push({ sessionId, cwd, updatedAt: 100 + createCalls.length, running: false, blank: true, projections: { values: {} } });
+        if (workspace !== undefined) workspace.sessionIds.push(sessionId);
+        return { sessionId };
+      },
+      rename: async (request) => {
+        renameCalls.push(request);
+        const item = findItem(request.sessionId);
+        if (item === undefined) throw new Error('session not found');
+        item.projections = { values: { title: String(request.title) } };
+        return { title: String(request.title), seq: 1 };
+      },
+    },
+    workspaceRegistry: {
+      list: () => workspaces,
+      get: (id) => workspaces.find((workspace) => String(workspace.id) === String(id)),
+      archivedSessionIds,
+    },
+    workspaceController: {
+      archiveSession: async ({ sessionId }) => {
+        if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId);
+        return { archivedSessionIds: [...archivedSessionIds] };
+      },
+    },
+    sessionQuery: { listSessions: async () => [] },
+    agents: {
+      list: () => [...liveAgents],
+      get: (id) => liveAgents.find((agent) => String(agent.id) === String(id)),
+    },
+  };
+  const ctx = {
+    effect(callback) {
+      const disposer = callback();
+      return () => {
+        if (typeof disposer === 'function') disposer();
+      };
+    },
+    on(name, listener) {
+      const list = listeners.get(name) ?? [];
+      list.push(listener);
+      listeners.set(name, list);
+      return () => {};
+    },
+    tools: {
+      register(definition, options) {
+        tools.push({ definition, options });
+        return () => {};
+      },
+    },
+    commands: {
+      register(definition) {
+        commands.push(definition);
+        return () => {};
+      },
+    },
+    get(name) {
+      return services[name];
+    },
+  };
+  apply(ctx);
+  const emit = (name, payload) => {
+    for (const listener of listeners.get(name) ?? []) listener(payload);
+  };
+  const listTool = tools.find((entry) => entry.definition.name === LIST_TOOL);
+  const ensureTool = tools.find((entry) => entry.definition.name === ENSURE_TOOL);
+  const sendTool = tools.find((entry) => entry.definition.name === SEND_TOOL);
+  const deleteTool = tools.find((entry) => entry.definition.name === DELETE_TOOL);
+  return {
+    ctx,
+    tools,
+    commands,
+    promptCalls,
+    services,
+    listTool,
+    ensureTool,
+    sendTool,
+    deleteTool,
+    listeners,
+    emit,
+    liveAgents,
+    makeAgent,
+    scopedRegistered,
+    scopedDisposed,
+    createCalls,
+    renameCalls,
+    workspaces,
+  };
+}
+
+// --- registration ----------------------------------------------------------
+assert.ok(inject.includes('tools') && inject.includes('commands'), 'host injects tools and commands');
+const host = createHost();
+assert.deepEqual(
+  host.tools.map((entry) => entry.definition.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+  'all Session tools registered',
+);
+assert.equal(typeof host.listTool.options.when, 'function', 'tools are step-gated');
+assert.equal(typeof host.ensureTool.options.when, 'function');
+assert.equal(typeof host.sendTool.options.when, 'function');
+assert.equal(host.commands.length, 1, 'toggle command registered');
+assert.equal(host.commands[0].name, 'sessioncomm');
+assert.equal(typeof host.commands[0].handler, 'function');
+
+// --- gating ----------------------------------------------------------------
+const agent = { id: 's1' };
+assert.equal(host.listTool.options.when({ agent }), true, 'root Sessions have the tools by default');
+assert.equal(host.ensureTool.options.when({ agent }), true);
+assert.equal(host.sendTool.options.when({ agent }), true);
+assert.equal(host.commands[0].handler({ agent, rawInput: 'status' }).text, 'sessioncomm:on', 'status reports the default on');
+assert.deepEqual(host.commands[0].handler({ agent, rawInput: 'off' }), { kind: 'success', text: 'sessioncomm:off' });
+assert.equal(host.listTool.options.when({ agent }), false, 'switch turns the tools off');
+
+// Subagent-owned Sessions default off and can be switched on explicitly.
+const subAgent = { id: 'sub1', session: { header: { origin: 'subagent' } } };
+assert.equal(host.listTool.options.when({ agent: subAgent }), false, 'subagent Sessions default off');
+host.commands[0].handler({ agent: subAgent, rawInput: 'on' });
+assert.equal(host.listTool.options.when({ agent: subAgent }), true, 'subagent Session can be enabled explicitly');
+
+// --- durable switch overrides ----------------------------------------------
+assert.ok(existsSync(STATE_FILE), 'switch state persisted to disk');
+const persistedOff = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+assert.equal(persistedOff.version, 2);
+assert.deepEqual(persistedOff.disabledSessionIds, ['s1']);
+assert.deepEqual(persistedOff.enabledSessionIds, ['sub1']);
+const reloadedOff = createHost();
+assert.equal(reloadedOff.listTool.options.when({ agent }), false, 'a plugin reload keeps the explicit off');
+assert.equal(reloadedOff.listTool.options.when({ agent: subAgent }), true, 'a plugin reload keeps the explicit on');
+assert.equal(reloadedOff.listTool.options.when({ agent: { id: 's2' } }), true, 'other root Sessions stay default-on');
+host.commands[0].handler({ agent, rawInput: 'on' });
+assert.equal(host.listTool.options.when({ agent }), true);
+host.commands[0].handler({ agent: subAgent, rawInput: 'off' });
+
+// --- existing-agent refresh: scoped registration emits tools/change ---------
+// Default-on root Sessions are installed at plugin load for live agents.
+const startupHost = createHost({ agentIds: ['s1'] });
+assert.deepEqual(
+  startupHost.scopedRegistered.map((entry) => entry.sessionId + ':' + entry.name).sort(),
+  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_list', 's1:session_comm_send'],
+  'plugin load installs scoped tools for a default-on live agent',
+);
+
+// Toggling off/on a live agent refreshes its scoped tools immediately.
+const scopedHost = createHost({ agentIds: ['s2'] });
+const liveS2 = scopedHost.liveAgents.find((value) => String(value.id) === 's2');
+assert.equal(scopedHost.scopedRegistered.length, 4, 'default-on live agent gets scoped tools at load');
+scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
+assert.equal(scopedHost.scopedDisposed.length, 4, 'turning the switch off removes the scoped tools');
+scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'on' });
+assert.equal(scopedHost.scopedRegistered.length, 8, 'turning the switch on re-registers the scoped tools');
+assert.deepEqual(
+  scopedHost.scopedRegistered.slice(-4).map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+);
+scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
+
+// A default-on Session whose agent is created later gets scoped tools on agent/created.
+const lateHost = createHost();
+const lateAgent = lateHost.makeAgent('s3');
+lateHost.liveAgents.push(lateAgent);
+lateHost.emit('agent/created', { agent: lateAgent });
+assert.deepEqual(
+  lateHost.scopedRegistered.filter((entry) => entry.sessionId === 's3').map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+  'agent/created installs scoped tools for a default-on Session',
+);
+lateHost.emit('agent/disposed', { agent: lateAgent });
+assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 4, 'agent disposal removes scoped tools');
+
+const exec = { agent, signal: new AbortController().signal };
+
+// --- list tool -------------------------------------------------------------
+const all = await host.listTool.definition.execute({}, exec);
+assert.equal(all.total, 4, 'blank Sessions are excluded by default; archived Sessions stay listed');
+assert.equal(all.excludedBlank, 1, 'the excluded blank count is reported');
+assert.deepEqual(
+  all.sessions.map((row) => row.sessionId),
+  ['s1', 's2', 'arch1', 'sub'],
+  'rows are newest-first',
+);
+const withBlanks = await host.listTool.definition.execute({ include_blank: true }, exec);
+assert.equal(withBlanks.total, 5, 'include_blank lists blank Sessions');
+assert.equal(withBlanks.excludedBlank, 0);
+assert.ok(
+  withBlanks.sessions.some((row) => row.sessionId === 'blank1' && row.blank === true),
+  'blank Session is flagged when included',
+);
+const s2Row = all.sessions.find((row) => row.sessionId === 's2');
+assert.equal(s2Row.label, '工作区A / 部署', 'row label is Workspace / title');
+assert.equal(s2Row.injectable, true);
+const subRow = all.sessions.find((row) => row.sessionId === 'sub');
+assert.equal(subRow.injectable, false, 'subagent-owned Session is marked non-injectable');
+assert.equal(subRow.reason, 'subagent');
+const archRow = all.sessions.find((row) => row.sessionId === 'arch1');
+assert.equal(archRow.archived, true, 'archived flag comes from workspaceRegistry.archivedSessionIds');
+assert.equal(archRow.injectable, false, 'archived Session is not injectable');
+assert.equal(archRow.reason, 'archived');
+assert.deepEqual(validateAgainstSchema(host.listTool.definition.output.schema, all), [], 'list output matches its declared schema');
+assert.equal(all.sessions[0].updatedAt, 30, 'updatedAt is part of the declared output');
+assert.ok(host.listTool.definition.output.render({}, all)[0].text.includes('不可注入:archived'), 'render marks archived Sessions');
+
+const filtered = await host.listTool.definition.execute({ query: '部署' }, exec);
+assert.deepEqual(filtered.sessions.map((row) => row.sessionId), ['s2']);
+const limited = await host.listTool.definition.execute({ limit: 1 }, exec);
+assert.equal(limited.returned, 1);
+assert.equal(limited.total, 4);
+assert.ok(host.listTool.definition.output.render({}, all)[0].text.includes('工作区A / 部署'), 'render lists full labels');
+
+// --- send tool -------------------------------------------------------------
+const sent = await host.sendTool.definition.execute({ session: 's2', message: '将 https://app.acme.com 上线' }, exec);
+assert.deepEqual(sent, {
+  sessionId: 's2',
+  label: '工作区A / 部署',
+  title: '部署',
+  cwd: 'C:\\w1',
+  created: false,
+  accepted: true,
+  withContext: false,
+  started: true,
+  turnStarted: true,
+  originSessionId: 's1',
+});
+assert.equal(host.promptCalls.length, 1);
+assert.equal(host.promptCalls[0].request.sessionId, 's2');
+assert.equal(host.promptCalls[0].request.mode, 'queue');
+assert.deepEqual(host.promptCalls[0].request.content, [{ type: 'text', text: '将 https://app.acme.com 上线' }]);
+assert.equal(typeof host.promptCalls[0].signal.throwIfAborted, 'function', 'prompt receives a real AbortSignal, not a source object');
+assert.ok(host.sendTool.definition.output.render({}, sent)[0].text.includes('工作区A / 部署'));
+assert.ok(host.sendTool.definition.output.render({}, sent)[0].text.includes('已确认目标会话启动 turn'));
+assert.deepEqual(validateAgainstSchema(host.sendTool.definition.output.schema, sent), [], 'send output matches its declared schema');
+
+// label resolution
+host.promptCalls.length = 0;
+await host.sendTool.definition.execute({ session: '工作区A / 部署', message: '继续' }, exec);
+assert.equal(host.promptCalls[0].request.sessionId, 's2', 'unique Workspace / title resolves to the Session');
+
+// blank Sessions are refused unless explicitly allowed
+await assert.rejects(
+  () => host.sendTool.definition.execute({ session: 'blank1', message: '新建文件夹 aaa' }, exec),
+  /空白会话/,
+  'blank target is refused by default',
+);
+host.promptCalls.length = 0;
+const blankSent = await host.sendTool.definition.execute({ session: 'blank1', message: '新建文件夹 aaa', allow_blank: true }, exec);
+assert.equal(blankSent.sessionId, 'blank1');
+assert.equal(host.promptCalls.length, 1, 'allow_blank: true permits the blank target');
+
+// archived Sessions are refused before any prompt is admitted
+await assert.rejects(() => host.sendTool.definition.execute({ session: 'arch1', message: 'x' }, exec), /已归档/, 'archived target is refused');
+assert.equal(host.promptCalls.length, 1, 'no prompt is admitted for an archived target');
+
+// blocked turns are surfaced instead of reporting success
+host.services.sessionController.sessionState.cursor = 100;
+host.services.sessionController.sessionState.running = false;
+host.services.sessionController.sessionState.active = false;
+host.services.sessionController.sessionEvents.records = [
+  { type: 'event', event: { type: 'turn/start', seq: 105, time: 1, data: {} } },
+  { type: 'event', event: { type: 'turn/end', seq: 106, time: 2, data: { reason: { kind: 'blocked' } } } },
+];
+host.promptCalls.length = 0;
+await assert.rejects(
+  () => host.sendTool.definition.execute({ session: 's2', message: 'x' }, exec),
+  /blocked/,
+  'a turn blocked by the host is surfaced as an error',
+);
+host.services.sessionController.sessionState.running = true;
+host.services.sessionController.sessionState.active = true;
+host.services.sessionController.sessionEvents.records = [];
+
+// confirm_start: false means fire-and-forget with an explicit note
+host.promptCalls.length = 0;
+const fireAndForget = await host.sendTool.definition.execute({ session: 's2', message: 'x', confirm_start: false }, exec);
+assert.equal(fireAndForget.started, false);
+assert.match(fireAndForget.note, /fire-and-forget/);
+
+// native @session context of the calling Session
+host.promptCalls.length = 0;
+const withContext = await host.sendTool.definition.execute({ session: 's2', message: '上线', include_context: true }, exec);
+assert.equal(withContext.withContext, true);
+const contextText = host.promptCalls[0].request.content[0].text;
+const encodedCaller = Buffer.from(JSON.stringify('s1'), 'utf8').toString('base64url');
+assert.ok(contextText.startsWith('上线'));
+assert.ok(contextText.includes(`@[开发](dsh-session:${encodedCaller})`), 'caller Session reference attached');
+
+// rejections
+await assert.rejects(() => host.sendTool.definition.execute({ session: 's1', message: 'x', include_context: true }, exec), /当前会话本身/);
+await assert.rejects(() => host.sendTool.definition.execute({ session: 'sub', message: 'x' }, exec), /不可注入/);
+await assert.rejects(() => host.sendTool.definition.execute({ session: '不存在', message: 'x' }, exec), /找不到会话/);
+await assert.rejects(() => host.sendTool.definition.execute({ session: 's2', message: '  ' }, exec), /message 参数必填/);
+
+// --- ensure tool -----------------------------------------------------------
+const ensured = await host.ensureTool.definition.execute({ workspace: '通用', title: '关闭应用' }, exec);
+assert.equal(ensured.created, true, 'ensure creates a missing titled Session');
+assert.equal(ensured.title, '关闭应用');
+assert.equal(ensured.workspace, '通用');
+assert.equal(ensured.cwd, TEMP_HOME);
+const ensuredAgain = await host.ensureTool.definition.execute({ workspace: '通用', title: '关闭应用' }, exec);
+assert.equal(ensuredAgain.created, false, 'ensure is idempotent');
+assert.equal(ensuredAgain.sessionId, ensured.sessionId);
+assert.equal(host.renameCalls.at(-1).title, '关闭应用', 'title is pinned through the user rename');
+assert.deepEqual(validateAgainstSchema(host.ensureTool.definition.output.schema, ensured), [], 'ensure output matches schema');
+
+// cwd-based ensure, directory must already exist
+const cwdEnsure = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '目录任务' }, exec);
+assert.equal(cwdEnsure.created, true);
+assert.equal(cwdEnsure.cwd, TEMP_HOME);
+assert.equal(cwdEnsure.workspace, '通用', 'a cwd matching a registered Workspace attaches the Session to it');
+const cwdList = await host.listTool.definition.execute({ title: '目录任务' }, exec);
+assert.equal(cwdList.sessions.length, 1);
+assert.equal(cwdList.sessions[0].workspace, '通用');
+assert.equal(cwdList.sessions[0].label, '通用 / 目录任务');
+assert.equal(cwdList.sessions[0].status, 'idle');
+assert.equal(cwdList.sessions[0].blank, false, 'a named ensure Session is not reported as blank');
+host.promptCalls.length = 0;
+const namedSend = await host.sendTool.definition.execute({ session: cwdEnsure.sessionId, message: '命名会话注入' }, exec);
+assert.equal(namedSend.sessionId, cwdEnsure.sessionId, 'a named ensure Session is injectable without allow_blank');
+assert.equal(host.promptCalls.at(-1).request.sessionId, cwdEnsure.sessionId);
+
+// An older cwd-created orphan with the same title is adopted instead of duplicated.
+catalogItems.push({ sessionId: 'orphan1', cwd: TEMP_HOME, updatedAt: 90, running: false, blank: true, projections: { values: { title: '孤儿任务' } } });
+const adopted = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '孤儿任务' }, exec);
+assert.equal(adopted.created, false, 'an existing orphan is reused instead of duplicated');
+assert.equal(adopted.sessionId, 'orphan1');
+assert.equal(adopted.workspace, '通用');
+assert.ok(host.workspaces.find((workspace) => workspace.id === 'w-generic').sessionIds.includes('orphan1'), 'adoption attaches the Session');
+const adoptedList = await host.listTool.definition.execute({ title: '孤儿任务' }, exec);
+assert.equal(adoptedList.sessions[0].label, '通用 / 孤儿任务');
+
+// With both an attached Session and an orphan of the same title, the attached one wins.
+const dup = await host.ensureTool.definition.execute({ workspace: '通用', title: '重复任务' }, exec);
+catalogItems.push({ sessionId: 'orphan2', cwd: TEMP_HOME, updatedAt: 91, running: false, blank: true, projections: { values: { title: '重复任务' } } });
+const dupAgain = await host.ensureTool.definition.execute({ workspace: '通用', title: '重复任务' }, exec);
+assert.equal(dupAgain.created, false);
+assert.equal(dupAgain.sessionId, dup.sessionId, 'the attached match is preferred');
+assert.deepEqual(dupAgain.orphans, ['orphan2'], 'orphan duplicates are reported for cleanup');
+
+// A plain directory outside any registered Workspace stays an orphan, but remains usable.
+mkdirSync(join(TEMP_HOME, 'plain-dir'), { recursive: true });
+const plain = await host.ensureTool.definition.execute({ cwd: join(TEMP_HOME, 'plain-dir'), title: '裸目录会话' }, exec);
+assert.equal(plain.created, true);
+assert.equal(plain.workspace, '');
+const plainList = await host.listTool.definition.execute({ title: '裸目录会话' }, exec);
+assert.equal(plainList.sessions[0].workspace, '');
+assert.equal(plainList.sessions[0].label, '裸目录会话');
+const plainSend = await host.sendTool.definition.execute({ session: plain.sessionId, message: '孤儿直接注入' }, exec);
+assert.equal(plainSend.sessionId, plain.sessionId, 'a named orphan Session is injectable without allow_blank');
+const orphanOnlyList = await host.listTool.definition.execute({ orphanOnly: true }, exec);
+assert.ok(orphanOnlyList.sessions.every((row) => row.workspace === ''), 'orphanOnly returns only 无工作区 Sessions');
+assert.ok(host.listTool.definition.output.render({}, orphanOnlyList)[0].text.includes('无工作区'), 'render marks 无工作区');
+await assert.rejects(
+  () => host.ensureTool.definition.execute({ cwd: join(TEMP_HOME, 'missing-dir'), title: 'x' }, exec),
+  /cwd 不存在/,
+  'a missing cwd is rejected instead of being created',
+);
+
+// 20 concurrent ensures of the same (workspace,title) create exactly one Session
+const beforeCreates = host.createCalls.length;
+const concurrent = await Promise.all(
+  Array.from({ length: 20 }, () => host.ensureTool.definition.execute({ workspace: '通用', title: '并发任务' }, exec)),
+);
+assert.equal(new Set(concurrent.map((value) => value.sessionId)).size, 1, 'concurrent ensures converge on one Session');
+assert.equal(host.createCalls.length - beforeCreates, 1, 'exactly one Session is created');
+
+// archived same-title conflict is explicit
+await assert.rejects(
+  () => host.ensureTool.definition.execute({ workspace: '工作区A', title: '旧会话' }, exec),
+  /归档/,
+  'an archived same-title Session is reported instead of being silently reused',
+);
+
+// --- list filters and pagination -------------------------------------------
+const generic = await host.listTool.definition.execute({ workspace: '通用', include_blank: true }, exec);
+assert.ok(generic.total >= 2, 'workspace filter matches Sessions in 通用');
+assert.ok(generic.sessions.every((row) => row.workspace === '通用'));
+assert.ok(generic.sessions.some((row) => row.title === '关闭应用' && row.cwd === TEMP_HOME));
+assert.ok(generic.sessions.every((row) => typeof row.cwd === 'string' && typeof row.injectable === 'boolean'));
+
+const blankOnly = await host.listTool.definition.execute({ blankOnly: true }, exec);
+assert.ok(blankOnly.sessions.length > 0 && blankOnly.sessions.every((row) => row.blank === true), 'blankOnly returns only blank Sessions');
+
+const injectableOnly = await host.listTool.definition.execute({ injectableOnly: true }, exec);
+assert.ok(injectableOnly.sessions.every((row) => row.injectable === true), 'injectableOnly filters non-injectable Sessions');
+
+const firstPage = await host.listTool.definition.execute({ limit: 2 }, exec);
+assert.equal(firstPage.returned, 2);
+assert.ok(typeof firstPage.nextCursor === 'string');
+const secondPage = await host.listTool.definition.execute({ limit: 2, cursor: firstPage.nextCursor }, exec);
+assert.equal(secondPage.returned, 2);
+assert.notEqual(secondPage.sessions[0].sessionId, firstPage.sessions[0].sessionId);
+
+// --- send by workspace/cwd + title -----------------------------------------
+host.promptCalls.length = 0;
+const sentByTitle = await host.sendTool.definition.execute(
+  { workspace: '通用', title: '关闭应用', message: '在桌面新建文件夹 bbb', taskId: 'task-42' },
+  exec,
+);
+assert.equal(sentByTitle.sessionId, ensured.sessionId, 'send resolves the ensured titled Session');
+assert.equal(sentByTitle.title, '关闭应用');
+assert.equal(sentByTitle.taskId, 'task-42');
+assert.equal(sentByTitle.originSessionId, 's1');
+assert.equal(sentByTitle.turnStarted, true);
+assert.match(host.promptCalls[0].request.content[0].text, /taskId：task-42/, 'taskId is attached to the injected message');
+assert.match(host.promptCalls[0].request.content[0].text, /任务来源会话：s1/);
+assert.deepEqual(validateAgainstSchema(host.sendTool.definition.output.schema, sentByTitle), [], 'send output matches its declared schema');
+
+const sentWithCreate = await host.sendTool.definition.execute(
+  { workspace: '通用', title: '新建任务', message: '继续', create_if_missing: true },
+  exec,
+);
+assert.equal(sentWithCreate.created, true, 'create_if_missing ensures the target first');
+assert.equal(host.promptCalls.at(-1).request.sessionId, sentWithCreate.sessionId);
+
+// title stays pinned after injection
+const afterSend = await host.ensureTool.definition.execute({ workspace: '通用', title: '关闭应用' }, exec);
+assert.equal(afterSend.sessionId, ensured.sessionId, 'title addressing stays stable after injection');
+assert.equal(afterSend.created, false);
+
+// --- taskFamily routing (v1.3.0) ------------------------------------------
+const CONFIG_FILE = join(TEMP_HOME, 'session-comm.config.json');
+const sleep = (ms) => new Promise((acceptSleep) => setTimeout(acceptSleep, ms));
+const writeFamilies = (families) => writeFileSync(CONFIG_FILE, JSON.stringify({ families }), 'utf8');
+
+writeFamilies({
+  环境探测: { workspace: '通用', title: '环境探测' },
+  文件操作: { workspace: '通用', title: '文件操作' },
+});
+await sleep(20);
+host.promptCalls.length = 0;
+const envSend = await host.sendTool.definition.execute({ taskFamily: '环境探测', message: '探测本机环境', taskId: 'task-env-1' }, exec);
+assert.equal(envSend.taskFamily, '环境探测', 'send reports the routed family');
+assert.equal(envSend.title, '环境探测');
+assert.equal(envSend.created, true, 'an unmapped family session is created on first use');
+assert.match(host.promptCalls[0].request.content[0].text, /taskId：task-env-1/);
+const envAgain = await host.sendTool.definition.execute({ taskFamily: '环境探测', message: '再探测一次' }, exec);
+assert.equal(envAgain.created, false, 'the same family reuses its session');
+assert.equal(envAgain.sessionId, envSend.sessionId);
+const envList = await host.listTool.definition.execute({ taskFamily: '环境探测', include_blank: true }, exec);
+assert.equal(envList.total, 1, 'list can filter by taskFamily');
+assert.equal(envList.sessions[0].taskFamily, '环境探测', 'list labels the matched session');
+assert.equal(envList.sessions[0].sessionId, envSend.sessionId);
+assert.deepEqual(validateAgainstSchema(host.listTool.definition.output.schema, envList), [], 'list labels match the declared schema');
+
+await assert.rejects(
+  () => host.sendTool.definition.execute({ taskFamily: '不存在', message: 'x' }, exec),
+  (error) => /unknown-family/.test(String(error.message)) && String(error.message).includes('环境探测'),
+  'unknown family reports the available families',
+);
+await assert.rejects(
+  () => host.sendTool.definition.execute({ session: 's2', taskFamily: '环境探测', message: 'x' }, exec),
+  /conflicting-target/,
+  'session + taskFamily is rejected',
+);
+await assert.rejects(
+  () => host.sendTool.definition.execute({ workspace: '通用', title: 'x', taskFamily: '环境探测', message: 'x' }, exec),
+  /conflicting-target/,
+  'workspace/title + taskFamily is rejected',
+);
+await assert.rejects(
+  () => host.sendTool.definition.execute({ title: 'x', taskFamily: '环境探测', message: 'x' }, exec),
+  /conflicting-target/,
+  'a bare title + taskFamily is rejected',
+);
+
+// Hot reload: a config edit is visible without reloading the plugin.
+writeFamilies({
+  环境探测: { workspace: '通用', title: '环境探测' },
+  云资源: { workspace: '通用', title: '云资源' },
+});
+await sleep(20);
+const cloudSend = await host.sendTool.definition.execute({ taskFamily: '云资源', message: '检查云资源' }, exec);
+assert.equal(cloudSend.created, true);
+assert.equal(cloudSend.taskFamily, '云资源');
+assert.equal(cloudSend.title, '云资源');
+
+// A malformed config degrades to "no families" instead of crashing.
+writeFileSync(CONFIG_FILE, '{ this is not json', 'utf8');
+await sleep(20);
+await assert.rejects(() => host.sendTool.definition.execute({ taskFamily: '环境探测', message: 'x' }, exec), /unknown-family/);
+
+// No config at all: v1.2.0 behavior is unchanged for the legacy selectors.
+rmSync(CONFIG_FILE, { force: true });
+await sleep(20);
+await assert.rejects(() => host.sendTool.definition.execute({ taskFamily: '环境探测', message: 'x' }, exec), /unknown-family/);
+host.promptCalls.length = 0;
+await host.sendTool.definition.execute({ session: 's2', message: '无配置兼容' }, exec);
+assert.equal(host.promptCalls.at(-1).request.sessionId, 's2', 'legacy send works without a config file');
+
+// The shipped example carries the recommended default naming.
+const example = JSON.parse(readFileSync(new URL('../session-comm.config.example.json', import.meta.url), 'utf8'));
+for (const name of ['环境探测', '文件操作', '应用控制', '云资源']) {
+  assert.ok(example.families[name], 'example config maps ' + name);
+}
+assert.equal(example.families['应用控制'].title, '关闭应用', 'recommended app-control session is 关闭应用');
+
+// --- delete tool: archive / permanent delete with safety guards -------------
+const makeSessionDir = (id) => {
+  const dir = join(TEMP_HOME, 'sessions', 'ws-test', id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), 'x', 'utf8');
+  return dir;
+};
+const CLEANUP_LOG = join(TEMP_HOME, 'session-comm', 'cleanup.log');
+catalogItems.push(
+  { sessionId: 'clean1', cwd: TEMP_HOME, updatedAt: 80, running: false, projections: { values: { title: '清理一号' } } },
+  { sessionId: 'clean2', cwd: TEMP_HOME, updatedAt: 81, running: false, projections: { values: { title: '清理二号' } } },
+  { sessionId: 'run1', cwd: TEMP_HOME, updatedAt: 82, running: true, projections: { values: { title: '运行中清理' } } },
+  { sessionId: 'subdel', cwd: TEMP_HOME, updatedAt: 83, running: false, origin: 'subagent', projections: { values: { title: '子代理清理' } } },
+);
+const cleanupDirs = {
+  clean1: makeSessionDir('clean1'),
+  clean2: makeSessionDir('clean2'),
+  run1: makeSessionDir('run1'),
+  subdel: makeSessionDir('subdel'),
+};
+
+const archived = await host.deleteTool.definition.execute({ session: 'clean1', mode: 'archive' }, exec);
+assert.equal(archived.count, 1);
+assert.equal(archived.results[0].ok, true);
+assert.ok(host.services.workspaceRegistry.archivedSessionIds.includes('clean1'), 'archive registers in the archive set');
+assert.ok(existsSync(cleanupDirs.clean1), 'archive keeps the Session files');
+assert.ok(readFileSync(CLEANUP_LOG, 'utf8').includes('"sessionId":"clean1"'), 'archive writes the audit log');
+assert.deepEqual(validateAgainstSchema(host.deleteTool.definition.output.schema, archived), [], 'delete output matches its declared schema');
+const archivedList = await host.listTool.definition.execute({ title: '清理一号', include_blank: true }, exec);
+assert.equal(archivedList.sessions[0].archived, true);
+
+const defaultMode = await host.deleteTool.definition.execute({ session: 'clean2' }, exec);
+assert.equal(defaultMode.results[0].mode, 'archive', 'mode defaults to archive (recoverable cleanup)');
+assert.equal(defaultMode.results[0].ok, true);
+
+await assert.rejects(
+  () => host.deleteTool.definition.execute({ session: 'clean2', mode: 'delete' }, exec),
+  /confirm-required/,
+  'permanent delete requires confirm: true',
+);
+const selfDelete = await host.deleteTool.definition.execute({ session: 's1', mode: 'archive' }, exec);
+assert.equal(selfDelete.results[0].ok, false);
+assert.match(selfDelete.results[0].error, /self-protected/);
+const runningDelete = await host.deleteTool.definition.execute({ session: 'run1', mode: 'archive' }, exec);
+assert.equal(runningDelete.results[0].ok, false);
+assert.match(runningDelete.results[0].error, /session-running/);
+const forced = await host.deleteTool.definition.execute({ session: 'run1', mode: 'archive', force: true }, exec);
+assert.equal(forced.results[0].ok, true, 'force allows an archive of a running Session');
+const subDelete = await host.deleteTool.definition.execute({ session: 'subdel', mode: 'archive' }, exec);
+assert.match(subDelete.results[0].error, /subagent-protected/);
+const subDeleteOk = await host.deleteTool.definition.execute({ session: 'subdel', mode: 'archive', allow_subagent: true }, exec);
+assert.equal(subDeleteOk.results[0].ok, true);
+
+const deleted = await host.deleteTool.definition.execute({ session: 'clean1', mode: 'delete', confirm: true }, exec);
+assert.equal(deleted.results[0].ok, true, 'archived Sessions can be permanently deleted');
+assert.equal(existsSync(cleanupDirs.clean1), false, 'delete removes the Session directory');
+
+const batch = await host.deleteTool.definition.execute({ ids: ['clean2', 'missing-x', 's1'], mode: 'archive' }, exec);
+assert.equal(batch.results.length, 3);
+assert.equal(batch.count, 1, 'batch count counts successful items only');
+assert.equal(batch.results[0].ok, true);
+assert.equal(batch.results[1].ok, false);
+assert.match(batch.results[1].error, /not-found/);
+assert.match(batch.results[2].error, /self-protected/);
+assert.ok(existsSync(cleanupDirs.clean2), 'batch archive keeps files');
+
+const auditLength = existsSync(CLEANUP_LOG) ? readFileSync(CLEANUP_LOG, 'utf8').length : 0;
+const dryDeleted = await host.deleteTool.definition.execute({ ids: ['clean2'], mode: 'delete', confirm: true, dryRun: true }, exec);
+assert.equal(dryDeleted.results[0].ok, true);
+assert.equal(dryDeleted.dryRun, true);
+assert.ok(existsSync(cleanupDirs.clean2), 'dryRun does not delete files');
+assert.equal(existsSync(CLEANUP_LOG) ? readFileSync(CLEANUP_LOG, 'utf8').length : 0, auditLength, 'dryRun writes no audit entry');
+
+const auditText = readFileSync(CLEANUP_LOG, 'utf8');
+assert.ok(auditText.includes('"callerSessionId":"s1"'));
+assert.ok(auditText.includes('"mode":"archive"'));
+assert.ok(auditText.includes('"mode":"delete"'));
+
+// switch back off: tools hidden again that instance
+host.commands[0].handler({ agent, rawInput: 'off' });
+assert.equal(host.sendTool.options.when({ agent }), false);
+
+rmSync(TEMP_HOME, { recursive: true, force: true });
+console.log('session-comm host smoke test: OK');

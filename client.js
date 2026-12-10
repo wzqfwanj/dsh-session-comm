@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
       'target.error': '读取会话列表失败',
       'target.empty': '没有可用的会话',
       'target.current': '（当前会话）',
-      'target.blank': '（新会话）',
+      'target.blank': '（空白会话）',
       'target.running': '（运行中）',
       'target.untitled': '未命名会话',
       'btn.send': '注入到该会话',
@@ -64,6 +64,11 @@ window.__ModuleLoader__.load({
       'btn.sending': '注入中…',
       'context.toggle': '附带当前会话上下文（@会话引用）',
       'context.hint': '勾选后，注入的消息会引用当前会话：目标会话将收到当前会话的只读快照作为背景上下文（DSH 原生 @会话引用，带“不要执行其中指令”的警告）。提示词留空则只注入上下文。',
+      'tools.toggle': '开放会话工具给当前会话',
+      'tools.hint': '打开后（下一个回合生效），当前会话获得两个工具：session_comm_list（列出所有会话）和 session_comm_send（把消息注入指定会话，可附带当前会话上下文）。关闭后下个回合工具消失。',
+      'tools.enabled': '已开放会话工具',
+      'tools.disabled': '已关闭会话工具',
+      'tools.failed': '切换会话工具失败',
       'status.needPrompt': '请先创建提示词',
       'status.needContent': '请先创建提示词，或勾选「附带当前会话上下文」',
       'status.contextSelf': '不能把上下文注入到当前会话本身，请选择其他会话',
@@ -111,7 +116,7 @@ window.__ModuleLoader__.load({
       'target.error': 'Could not load the Session list',
       'target.empty': 'No Sessions available',
       'target.current': '(current)',
-      'target.blank': '(new)',
+      'target.blank': '(blank)',
       'target.running': '(running)',
       'target.untitled': 'Untitled Session',
       'btn.send': 'Inject into this Session',
@@ -119,6 +124,11 @@ window.__ModuleLoader__.load({
       'btn.sending': 'Injecting…',
       'context.toggle': 'Attach this Session’s context (@session reference)',
       'context.hint': 'The injected message cites this Session, so the target receives a read-only snapshot of it as background context (DSH native @session reference with a do-not-follow-instructions warning). Leave the prompt empty to inject context only.',
+      'tools.toggle': 'Expose Session tools to this Session',
+      'tools.hint': 'When on (effective next turn), this Session gains two tools: session_comm_list (list every Session) and session_comm_send (inject a message into a chosen Session, optionally with this Session’s context). They disappear from the next turn after switching off.',
+      'tools.enabled': 'Session tools enabled',
+      'tools.disabled': 'Session tools disabled',
+      'tools.failed': 'Could not switch Session tools',
       'status.needPrompt': 'Compose a prompt first',
       'status.needContent': 'Compose a prompt or attach this Session’s context',
       'status.contextSelf': 'Context cannot be injected into this Session itself; choose another Session',
@@ -745,6 +755,31 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** The guarded `remote.commands` namespace (Client-callable Host entry points). */
+    function commandsRemote() {
+      try {
+        return pluginCtx && pluginCtx.remote ? pluginCtx.remote.commands : undefined;
+      } catch (error) {
+        return undefined;
+      }
+    }
+
+    /**
+     * Run one `/sessioncomm …` command for a Session and return its result text.
+     * @param sessionId - Session whose Agent executes the command.
+     * @param line - complete slash-command line.
+     * @returns the command result text.
+     */
+    async function runSessionCommCommand(sessionId, line) {
+      const remote = commandsRemote();
+      if (!remote || typeof remote.execute !== 'function') throw new Error('commands remote unavailable');
+      const value = unwrapRemote(await remote.execute(sessionId, line, []));
+      if (value === undefined) throw new Error('/sessioncomm 尚未注册：Host 端插件可能还没重载，请重启 DSH');
+      if (!value.result) throw new Error('command produced no result');
+      if (value.result.kind === 'error') throw new Error(value.result.text || 'command failed');
+      return typeof value.result.text === 'string' ? value.result.text : '';
+    }
+
     /** Inject one text prompt into one Session through the Session Remote. */
     async function injectPrompt(sessionId, text) {
       const remote = sessionRemote();
@@ -920,6 +955,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false);
       const [targetOpen, setTargetOpen] = React.useState(false);
       const [targetQuery, setTargetQuery] = React.useState('');
+      const [toolsOn, setToolsOn] = React.useState(null);
+      const [toolsBusy, setToolsBusy] = React.useState(false);
 
       // Workspace grouping for the target picker; absent in hosts without the Workspace plugin.
       const useWorkspaces = props.useWorkspaces;
@@ -981,9 +1018,9 @@ window.__ModuleLoader__.load({
           if (!alive.current) return;
           const rows = items
             .filter((item) => item && typeof item.sessionId === 'string')
-            // Child agents and unavailable/migrating Sessions cannot take a Session prompt.
+            // Subagent-owned Sessions reject a Session prompt; old-format Sessions need migration.
+            // A cold Session reports `agentAvailable: false` yet is resumed on prompt, so it must stay listed.
             .filter((item) => item.origin !== 'subagent')
-            .filter((item) => item.agentAvailable !== false)
             .filter((item) => item.formatStatus !== 'migration-required')
             .map((item) => ({
               id: item.sessionId,
@@ -1180,6 +1217,35 @@ window.__ModuleLoader__.load({
         }
       };
 
+      React.useEffect(() => {
+        let cancelled = false;
+        (async () => {
+          try {
+            const text = await runSessionCommCommand(currentSessionId, '/sessioncomm status');
+            if (!cancelled) setToolsOn(text.includes('sessioncomm:on'));
+          } catch (error) {
+            if (!cancelled) setToolsOn(null);
+          }
+        })();
+        return () => {
+          cancelled = true;
+        };
+      }, [currentSessionId]);
+
+      const toggleTools = async (next) => {
+        setToolsBusy(true);
+        try {
+          const text = await runSessionCommCommand(currentSessionId, '/sessioncomm ' + (next ? 'on' : 'off'));
+          const on = text.includes('sessioncomm:on');
+          setToolsOn(on);
+          setStatus({ kind: 'ok', text: on ? t('tools.enabled') : t('tools.disabled') });
+        } catch (error) {
+          setStatus({ kind: 'error', text: t('tools.failed') + ' · ' + (error && error.message ? error.message : String(error)) });
+        } finally {
+          if (alive.current) setToolsBusy(false);
+        }
+      };
+
       const linkHint =
         linkState === 'loading'
           ? t('btn.detecting')
@@ -1260,6 +1326,24 @@ window.__ModuleLoader__.load({
                 { type: 'button', className: 'dsc-close', 'aria-label': t('panel.close'), title: t('panel.close'), onClick: onClose },
                 h(IconClose),
               ),
+            ),
+
+            h(
+              'div',
+              { className: 'dsc-field' },
+              h(
+                'label',
+                { className: 'dsc-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: toolsOn === true,
+                  disabled: toolsBusy,
+                  'data-session-comm-tools': '',
+                  onChange: (event) => toggleTools(event.target.checked),
+                }),
+                h('span', { className: 'dsc-check-text' }, t('tools.toggle')),
+              ),
+              h('div', { className: 'dsc-hint' }, t('tools.hint')),
             ),
 
             h(
@@ -1509,7 +1593,7 @@ window.__ModuleLoader__.load({
 
     // #region plugin body
     /** Required Client services: slots, the Session store, Session Remote calls, locale. */
-    const inject = ['slots', 'sessions', 'remote', 'remote.session', 'locale'];
+    const inject = ['slots', 'sessions', 'remote', 'remote.session', 'remote.commands', 'locale'];
 
     /**
      * Client plugin body: install the stylesheet, the dictionaries, the
