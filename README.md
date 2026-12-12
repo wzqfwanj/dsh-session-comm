@@ -1,5 +1,8 @@
 # 会话通信插件（Session Comm）
 
+<p align="center"><img src="docs/screenshots/hero.png" width="720" alt="dsh-session-comm 会话通信插件 hero"></p>
+<p align="center"><sub>界面示意图，可用真实截图替换</sub></p>
+
 > DSH 插件 · MIT License · 仓库 [wzqfwanj/dsh-session-comm](https://github.com/wzqfwanj/dsh-session-comm)
 
 给**每个会话的输入框工具栏**加一个入口：读取当前会话「开发完成的系统链接」，手动创建提示词，并**注入到指定会话**执行任务；还可以把**当前会话上下文**以 DSH 原生 `@会话引用` 注入到指定会话作为背景。

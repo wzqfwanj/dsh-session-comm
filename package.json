@@ -28,5 +28,11 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "license": "MIT",
+  "author": "wzqfwanj <117358539+wzqfwanj@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wzqfwanj/dsh-session-comm.git"
   }
 }
