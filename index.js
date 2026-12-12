@@ -22,6 +22,11 @@ const LIST_TOOL = 'session_comm_list';
 const ENSURE_TOOL = 'session_comm_ensure';
 const SEND_TOOL = 'session_comm_send';
 const DELETE_TOOL = 'session_comm_delete';
+const RENAME_TOOL = 'session_comm_rename';
+const FORK_TOOL = 'session_comm_fork';
+const WORKSPACE_TOOL = 'session_comm_workspace_create';
+const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
+const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 
 /** Shared routing convention embedded in every tool description. */
 const SELECTION_RULE =
@@ -33,6 +38,16 @@ const SELECTION_RULE =
 const STATE_DIR = process.env.DSH_HOME ? join(process.env.DSH_HOME, 'session-comm') : join(homedir(), '.dsh', 'session-comm');
 const STATE_FILE = join(STATE_DIR, 'tools-enabled.json');
 const STATE_VERSION = 2;
+/** Deleted Session ids that must never be reused by ensure/list/send again. */
+const TOMBSTONE_FILE = join(STATE_DIR, 'tombstones.json');
+/** DSH's durable workspace index (membership/order); best-effort synced on permanent delete. */
+const WORKSPACE_INDEX_FILE = process.env.DSH_HOME
+  ? join(process.env.DSH_HOME, 'storages', 'workspace.json')
+  : join(homedir(), '.dsh', 'storages', 'workspace.json');
+/** Derived Session projection cache; deleted with its Session on permanent delete. */
+const PROJ_CACHE_DIR = process.env.DSH_HOME
+  ? join(process.env.DSH_HOME, 'storages', 'session_projcache', 'sessions')
+  : join(homedir(), '.dsh', 'storages', 'session_projcache', 'sessions');
 /** Append-only audit log for archive/delete operations. */
 const CLEANUP_LOG_FILE = join(STATE_DIR, 'cleanup.log');
 /** DSH Session storage root; permanent deletion removes one Session directory below it. */
@@ -314,6 +329,8 @@ async function readSessionCatalog(ctx, signal) {
     }
   }
   const { workspaces, archived } = readWorkspaces(ctx);
+  const tombstones = loadTombstones();
+  const stored = readStoredSessionIds();
   const owner = new Map();
   for (const workspace of workspaces) {
     const ids = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : [];
@@ -323,18 +340,22 @@ async function readSessionCatalog(ctx, signal) {
   for (const item of items) {
     const id = String(item && item.sessionId !== undefined ? item.sessionId : '');
     if (!id) continue;
+    if (tombstones.has(id)) continue; // permanently deleted: never surface or reuse it again
     const workspace = owner.get(id);
     const projectedTitle = titleOf(item);
     const workspaceTitle = workspace ? String(workspace.title || '') || folderName(workspace.path) : '';
     const title = projectedTitle || folderName(item.cwd) || id;
     const isArchived = archived.has(id);
+    const storageOk = stored.has(id);
     const nonInjectableReason = isArchived
       ? 'archived'
       : item.origin === 'subagent'
         ? 'subagent'
         : item.formatStatus === 'migration-required'
           ? 'migration-required'
-          : undefined;
+          : !storageOk
+            ? 'storage-missing'
+            : undefined;
     const cwd = typeof item.cwd === 'string' ? item.cwd : '';
     // A titled Session is a *named* Session: DSH still stores no message yet, but the owner
     // (or ensure) deliberately created it. Only an untitled fresh Session is the "blank" case
@@ -353,6 +374,7 @@ async function readSessionCatalog(ctx, signal) {
       running: item.running === true,
       blank,
       archived: isArchived,
+      storage: storageOk ? 'ok' : 'missing',
       status: item.running === true ? 'running' : blank ? 'blank' : 'idle',
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
       injectable: nonInjectableReason === undefined,
@@ -467,10 +489,23 @@ async function ensureSession(ctx, input, signal) {
   const location = resolveLocation(ctx, input);
   const title = normalizeTitle(input.title);
   const onArchived = input.on_archived === 'create' ? 'create' : 'reject';
+  const onMissing = input.on_missing === 'create' ? 'create' : 'reject';
   const key = location.key + '\u0000' + title.toLowerCase();
   return await withEnsureLock(key, async () => {
     const catalog = await readSessionCatalog(ctx, signal);
-    const matches = sameTitledRows(catalog.rows, location, title);
+    let matches = sameTitledRows(catalog.rows, location, title);
+    const missingStorage = matches.filter((row) => row.storage === 'missing');
+    if (missingStorage.length > 0) {
+      if (onMissing !== 'create') {
+        throw toolError(
+          'session-storage-missing',
+          '同名会话的存储文件缺失（投影/工作区仍有残留）：' +
+            missingStorage.map((row) => row.sessionId).join(', ') +
+            '；不会复用空壳，可传 on_missing: "create" 新建一个',
+        );
+      }
+      matches = matches.filter((row) => row.storage !== 'missing');
+    }
     const active = matches.filter((row) => !row.archived && row.injectable);
     const archived = matches.filter((row) => row.archived);
     const injectableBlocked = matches.filter((row) => !row.archived && !row.injectable);
@@ -588,6 +623,7 @@ function formatSessionList(value) {
   const lines = value.sessions.map((row) => {
     const tags = [];
     if (!row.workspace) tags.push('无工作区');
+    if (row.storage === 'missing') tags.push('存储缺失');
     if (row.archived) tags.push('已归档');
     if (!row.injectable) tags.push('不可注入:' + row.reason);
     if (row.blank) tags.push('空白会话');
@@ -672,7 +708,7 @@ function listToolDefinition(ctx) {
   return {
     name: LIST_TOOL,
     description:
-      '列出/过滤本机会话（sessionId、工作区、标题、cwd、状态、任务族、空白/归档/可注入）。会话定位以「工作区名 + 标题」为准，cwd 只是落点；不在任何工作区的孤儿会话标「无工作区」（可用 orphanOnly 过滤）。默认排除无标题空白会话、按活跃度倒序、每页 200 条；用 workspace/cwd/title/taskFamily/blankOnly/injectableOnly 过滤，用 cursor 翻页。' +
+      '列出/过滤本机会话（sessionId、工作区、标题、cwd、状态、存储状态、任务族、空白/归档/可注入）。会话定位以「工作区名 + 标题」为准，cwd 只是落点；不在任何工作区的孤儿会话标「无工作区」（可用 orphanOnly 过滤）；存储文件缺失的会话 storage=missing、不可注入。默认排除无标题空白会话、按活跃度倒序、每页 200 条；用 workspace/cwd/title/taskFamily/blankOnly/injectableOnly 过滤，用 cursor 翻页。' +
       SELECTION_RULE +
       '结果中的 sessionId 可直接传给 ' +
       SEND_TOOL +
@@ -748,6 +784,7 @@ function listToolDefinition(ctx) {
                 label: { type: 'string' },
                 cwd: { type: 'string' },
                 status: { type: 'string' },
+                storage: { type: 'string' },
                 taskFamily: { type: 'string' },
                 blank: { type: 'boolean' },
                 archived: { type: 'boolean' },
@@ -816,6 +853,7 @@ function listToolDefinition(ctx) {
         label: row.label,
         cwd: row.cwd,
         status: row.status,
+        storage: row.storage,
         ...(row.taskFamily === undefined ? {} : { taskFamily: row.taskFamily }),
         blank: row.blank,
         archived: row.archived,
@@ -843,7 +881,7 @@ function ensureToolDefinition(ctx) {
   return {
     name: ENSURE_TOOL,
     description:
-      '在指定工作区或目录内按标题 find-or-create 会话，并锁定该标题（不会被 DSH 自动改名）。会话身份是（工作区名, 标题）：cwd 只是落点，命中已注册工作区路径时会归属该工作区；未归属的孤儿同名会话会被自动挂回工作区而不是重复新建。workspace 与 cwd 二选一；cwd 必须是已存在的目录（不会自动创建）。同名并发只创建一个；已归档同名默认报错（可用 on_archived: "create" 新建）。返回的 sessionId 可传给 ' +
+      '在指定工作区或目录内按标题 find-or-create 会话，并锁定该标题（不会被 DSH 自动改名）。会话身份是（工作区名, 标题）：cwd 只是落点，命中已注册工作区路径时会归属该工作区；未归属的孤儿同名会话会被自动挂回工作区而不是重复新建。同名候选若存储文件缺失（投影/工作区残留），默认报 session-storage-missing，不会复用空壳（on_missing:"create" 可忽略并新建）。workspace 与 cwd 二选一；cwd 必须是已存在的目录（不会自动创建）。同名并发只创建一个；已归档同名默认报错（可用 on_archived: "create" 新建）。返回的 sessionId 可传给 ' +
       SEND_TOOL +
       '。' +
       SELECTION_RULE,
@@ -868,6 +906,11 @@ function ensureToolDefinition(ctx) {
           type: 'string',
           enum: ['reject', 'create'],
           description: '可选：同位置存在同名已归档会话时的策略。默认 reject（提示先取消归档）；create 则新建一个同名活动会话。',
+        },
+        on_missing: {
+          type: 'string',
+          enum: ['reject', 'create'],
+          description: '可选：同名候选会话的存储文件缺失（投影/工作区残留）时的策略。默认 reject（报 session-storage-missing，不复用空壳）；create 则忽略缺失候选并新建。',
         },
       },
     },
@@ -902,7 +945,7 @@ function sendToolDefinition(ctx) {
   return {
     name: SEND_TOOL,
     description:
-      '把一条消息注入到指定会话并让它执行。目标三选一：① taskFamily（任务族映射，推荐：先按任务族路由，不存在则自动 ensure 专用会话）；② session（sessionId 或唯一「工作区 / 标题」）；③ workspace | cwd + title（配合 create_if_missing 时先 ensure）。' +
+      '把一条消息注入到指定会话并让它执行。目标三选一：① taskFamily（任务族映射，推荐：先按任务族路由，不存在则自动 ensure 专用会话）；② session（sessionId 或唯一「工作区 / 标题」）；③ workspace | cwd + title（配合 create_if_missing 时先 ensure）。存储缺失的会话直接拒绝（session-storage-missing），不会 accepted 后无回执。' +
       '支持 taskId 透传（自动把来源会话与 taskId 附在消息末尾）；默认拒绝空白/归档/subagent 会话，并确认目标 turn 真的启动。' +
       SELECTION_RULE,
     parameters: {
@@ -1041,6 +1084,14 @@ function sendToolDefinition(ctx) {
             }
           }
         }
+        if (target.storage === 'missing') {
+          throw toolError(
+            'session-storage-missing',
+            '会话「' + target.label + '」的存储文件缺失（投影/工作区仍有残留），不会注入；请用 ' +
+              ENSURE_TOOL +
+              ' 的 on_missing:"create" 新建，或先清理残留',
+          );
+        }
         if (target.archived) {
           throw toolError('archived', '会话「' + target.label + '」已归档，无法注入：DSH 的 ArchivedSessionGate 会直接拒绝该 turn。请先取消归档后再试。');
         }
@@ -1083,7 +1134,19 @@ function sendToolDefinition(ctx) {
           const location = resolveLocation(ctx, { workspace: workspaceArg, cwd: cwdArg });
           const title = normalizeTitle(titleArg);
           const catalog = await readSessionCatalog(ctx, exec.signal);
-          const matches = sameTitledRows(catalog.rows, location, title).filter((row) => !row.archived && row.injectable);
+          const titled = sameTitledRows(catalog.rows, location, title);
+          const matches = titled.filter((row) => !row.archived && row.injectable);
+          if (matches.length === 0) {
+            const missing = titled.filter((row) => row.storage === 'missing');
+            if (missing.length > 0) {
+              throw toolError(
+                'session-storage-missing',
+                '目标同名会话的存储文件缺失（投影/工作区仍有残留）：' +
+                  missing.map((row) => row.sessionId).join(', ') +
+                  '；请用 ' + ENSURE_TOOL + ' 的 on_missing:"create" 新建，或先清理残留',
+              );
+            }
+          }
           const attachedMatches = matches.filter((row) => row.workspaceId !== undefined);
           const orphanMatches = matches.filter((row) => row.workspaceId === undefined);
           if (attachedMatches.length > 1) {
@@ -1252,7 +1315,6 @@ async function archiveSessionId(ctx, sessionId) {
 /** Permanently remove one Session's stored directory (best effort, DSH storage layout). */
 async function deleteSessionStorage(ctx, sessionId) {
   const directories = sessionDirectoriesOf(sessionId);
-  if (directories.length === 0) throw toolError('no-session-files', '未找到该会话的存储目录（可能不是本机会话）');
   for (const directory of directories) {
     try {
       rmSync(directory, { recursive: true, force: true });
@@ -1260,6 +1322,7 @@ async function deleteSessionStorage(ctx, sessionId) {
       throw toolError('cleanup-failed', '删除会话目录失败：' + directory + '：' + (error && error.message ? error.message : String(error)));
     }
   }
+  return directories.length;
 }
 
 /** Format one delete-tool result. */
@@ -1289,7 +1352,7 @@ function deleteToolDefinition(ctx) {
   return {
     name: DELETE_TOOL,
     description:
-      '归档或永久删除会话（清理孤儿/测试残留用）。默认 mode="archive"（软删除，可在 UI 恢复，推荐日常清理）；mode="delete" 仅特殊场景，永久删除且必须 confirm:true（不可恢复）。支持 session 单个或 ids 批量（≤50）、dryRun 预览、force 覆盖 running 限制、allow_subagent。安全规则：拒绝调用方自己所在会话、默认拒绝 running 会话、默认拒绝 subagent 会话；批量逐项返回结果，部分失败不影响其他项；archive/delete 均写入 $DSH_HOME/session-comm/cleanup.log 审计。',
+      '归档或永久删除会话（清理孤儿/测试残留用）。默认 mode="archive"（软删除，可在 UI 恢复，推荐日常清理）；mode="delete" 仅特殊场景，永久删除且必须 confirm:true（不可恢复）：会先归档、再删存储目录，然后写入 tombstone、清理 projcache 并尽力从 workspace.json 移除该 id，之后 ensure/list/send 都不会再复用该空壳。支持 session 单个或 ids 批量（≤50）、dryRun 预览、force 覆盖 running 限制、allow_subagent。安全规则：拒绝调用方自己所在会话、默认拒绝 running 会话、默认拒绝 subagent 会话；批量逐项返回结果，部分失败不影响其他项；archive/delete 均写入 $DSH_HOME/session-comm/cleanup.log 审计。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1394,6 +1457,8 @@ function deleteToolDefinition(ctx) {
           continue;
         }
         let error;
+        let archivedBeforeDelete = false;
+        let tombstoned = false;
         if (row.sessionId === callerId) error = 'session_comm:self-protected 不能清理调用方自己所在的会话';
         else if (row.reason === 'subagent' && !allowSubagent) error = 'session_comm:subagent-protected 默认拒绝清理 subagent 会话（可传 allow_subagent: true）';
         else if (row.running && !force) error = 'session_comm:session-running 会话正在运行，默认拒绝清理（可传 force: true，会先取消该 turn）';
@@ -1402,6 +1467,14 @@ function deleteToolDefinition(ctx) {
             if (mode === 'archive') {
               await archiveSessionId(ctx, row.sessionId);
             } else {
+              // Permanent deletion: archive first (best effort), then remove storage and
+              // reconcile every derived surface so the id cannot be reused as an empty shell.
+              try {
+                await archiveSessionId(ctx, row.sessionId);
+                archivedBeforeDelete = true;
+              } catch (archiveError) {
+                // archiving is best effort; deletion still proceeds with an explicit tombstone
+              }
               if (row.running && force && controller && typeof controller.cancel === 'function') {
                 try {
                   controller.cancel({ sessionId: row.sessionId });
@@ -1411,6 +1484,10 @@ function deleteToolDefinition(ctx) {
                 }
               }
               await deleteSessionStorage(ctx, row.sessionId);
+              addTombstone(row.sessionId);
+              removeProjectionCache(row.sessionId);
+              removeSessionFromWorkspaceIndex(row.sessionId);
+              tombstoned = true;
             }
           } catch (cleanupError) {
             error = cleanupError && cleanupError.message ? cleanupError.message : String(cleanupError);
@@ -1438,6 +1515,7 @@ function deleteToolDefinition(ctx) {
             ok,
             ...(ok ? {} : { error }),
             force,
+            ...(modeForRow === 'delete' ? { archivedBeforeDelete, tombstoned } : {}),
           });
         }
       }
@@ -1450,12 +1528,611 @@ function deleteToolDefinition(ctx) {
   };
 }
 
+/** Format one rename result. */
+function formatRenameResult(value) {
+  return '已将会话 ' + value.sessionId + ' 重命名为「' + value.title + '」（seq=' + value.seq + '）。';
+}
+
+/** Format one fork result. */
+function formatForkResult(value) {
+  return (
+    '已从会话 ' +
+    value.sourceSessionId +
+    ' 分支出新会话 ' +
+    value.newSessionId +
+    '，并命名为「' +
+    value.title +
+    '」。旧会话未改动。'
+  );
+}
+
+/**
+ * Rename-tool definition: rename one Session through the official Session Remote.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function renameToolDefinition(ctx) {
+  return {
+    name: RENAME_TOOL,
+    description:
+      '重命名会话（只改标题，不注入消息）。session 可传 sessionId 或唯一「工作区 / 标题」；冷会话会自动 resume；标题由 DSH 规范化/截断，空标题会被拒绝。返回 {sessionId,title,seq}；可配合 ' +
+      LIST_TOOL +
+      ' 批量整理项目会话。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['session', 'title'],
+      properties: {
+        session: {
+          type: 'string',
+          description: '目标会话：sessionId，或唯一的「工作区 / 标题」/会话标题。',
+        },
+        title: {
+          type: 'string',
+          description: '新标题（用户标题，会锁定并压制自动标题；由 DSH 规范化/截断）。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sessionId: { type: 'string' },
+          title: { type: 'string' },
+          seq: { type: 'integer' },
+        },
+      },
+      render: (_args, value) => textBlock(formatRenameResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const sessionArg = typeof input.session === 'string' ? input.session.trim() : '';
+      if (!sessionArg) throw toolError('session-required', 'session 参数必填：sessionId 或唯一「工作区 / 标题」');
+      const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
+      if (!rawTitle) throw toolError('title-invalid', 'title 不能为空');
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const row = resolveCleanupTarget(catalog.rows, sessionArg);
+      if (row === undefined) throw toolError('session-not-found', '找不到会话「' + sessionArg + '」；先用 ' + LIST_TOOL + ' 查看可用会话');
+      const controller = ctx.get('sessionController');
+      if (!controller || typeof controller.rename !== 'function') throw toolError('session-remote-unavailable', 'Session Remote 不可用，无法重命名');
+      try {
+        const renamed = await controller.rename({ sessionId: row.sessionId, title: rawTitle });
+        return {
+          sessionId: row.sessionId,
+          title: renamed && typeof renamed.title === 'string' ? renamed.title : rawTitle,
+          seq: renamed && Number.isInteger(renamed.seq) ? renamed.seq : 0,
+        };
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw toolError('rename-failed', '重命名会话「' + row.label + '」失败：' + detail);
+      }
+    },
+  };
+}
+
+/**
+ * Fork-tool definition: fork one Session at a completed-turn prefix, then rename the child.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function forkToolDefinition(ctx) {
+  return {
+    name: FORK_TOOL,
+    description:
+      '从源会话 fork 出新会话（复制到某个完整 turn 的事件前缀，默认最近一个完整 turn），并立即把新会话重命名为指定标题；旧会话保持不变。session 可传 sessionId 或唯一「工作区 / 标题」；atSeq 可选（精确的包含式源事件 seq）。源会话没有完整 turn / 父历史不足 / 需要迁移时会返回明确错误。返回 {sourceSessionId,newSessionId,title}。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['session', 'title'],
+      properties: {
+        session: {
+          type: 'string',
+          description: '源会话：sessionId，或唯一的「工作区 / 标题」/会话标题。',
+        },
+        title: {
+          type: 'string',
+          description: '新分支会话的标题（覆盖 fork 继承的标题；由 DSH 规范化/截断）。',
+        },
+        atSeq: {
+          type: 'integer',
+          description: '可选：精确的包含式源事件 seq；不传则选择最近一个完整 turn 的边界。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sourceSessionId: { type: 'string' },
+          newSessionId: { type: 'string' },
+          title: { type: 'string' },
+        },
+      },
+      render: (_args, value) => textBlock(formatForkResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const sessionArg = typeof input.session === 'string' ? input.session.trim() : '';
+      if (!sessionArg) throw toolError('session-required', 'session 参数必填：sessionId 或唯一「工作区 / 标题」');
+      const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
+      if (!rawTitle) throw toolError('title-invalid', 'title 不能为空');
+      let atSeq;
+      if (input.atSeq !== undefined) {
+        if (!Number.isSafeInteger(input.atSeq) || input.atSeq < 0) throw toolError('invalid-arguments', 'atSeq 必须是非负整数');
+        atSeq = input.atSeq;
+      }
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const row = resolveCleanupTarget(catalog.rows, sessionArg);
+      if (row === undefined) throw toolError('session-not-found', '找不到会话「' + sessionArg + '」；先用 ' + LIST_TOOL + ' 查看可用会话');
+      const controller = ctx.get('sessionController');
+      if (!controller || typeof controller.fork !== 'function' || typeof controller.rename !== 'function') {
+        throw toolError('session-remote-unavailable', 'Session Remote 不可用，无法分支会话');
+      }
+      let forked;
+      try {
+        forked = await controller.fork({ sessionId: row.sessionId, ...(atSeq === undefined ? {} : { atSeq }) });
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        if (/fork-unavailable|no completed turn/i.test(detail)) {
+          throw toolError('fork-unavailable', '源会话没有可用的完整 turn（或父历史不足）：' + detail);
+        }
+        if (/migration-required/i.test(detail)) {
+          throw toolError('migration-required', '源会话需要先完成迁移才能 fork：' + detail);
+        }
+        if (/not-found/i.test(detail)) throw toolError('session-not-found', '源会话不存在：' + detail);
+        throw toolError('fork-failed', '从会话「' + row.label + '」fork 失败：' + detail);
+      }
+      const newSessionId = String(forked && forked.sessionId ? forked.sessionId : '');
+      if (!newSessionId) throw toolError('fork-failed', 'fork 未返回新 sessionId');
+      try {
+        const renamed = await controller.rename({ sessionId: newSessionId, title: rawTitle });
+        return {
+          sourceSessionId: row.sessionId,
+          newSessionId,
+          title: renamed && typeof renamed.title === 'string' ? renamed.title : rawTitle,
+        };
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw toolError('rename-failed', '分支已创建（' + newSessionId + '）但重命名失败：' + detail);
+      }
+    },
+  };
+}
+
+/** Require one existing directory for a Workspace path; never creates it. */
+function requireWorkspaceDirectory(value) {
+  const candidate = String(value || '').trim();
+  if (candidate.length === 0) throw toolError('path-required', 'path 不能为空');
+  let absolute;
+  try {
+    absolute = resolve(candidate);
+  } catch (error) {
+    throw toolError('invalid-path', '无法解析 path「' + candidate + '」');
+  }
+  try {
+    if (!statSync(absolute).isDirectory()) throw toolError('path-not-directory', 'path 不是目录：' + absolute);
+  } catch (error) {
+    if (error && error.code === 'session_comm:path-not-directory') throw error;
+    throw toolError('path-not-found', 'path 不存在：' + absolute + '（不会自动创建目录）');
+  }
+  return absolute;
+}
+
+/** Format one workspace-create result. */
+function formatWorkspaceResult(value) {
+  if (value.dryRun) {
+    return value.workspaceId
+      ? '[dryRun] 校验通过：工作区「' + value.name + '」已存在（' + value.path + '），不会写入。'
+      : '[dryRun] 校验通过：将注册工作区「' + value.name + '」（' + value.path + '），不会写入。';
+  }
+  return (
+    (value.created ? '已注册' : '复用已有') +
+    '工作区「' +
+    value.name +
+    '」（' +
+    value.path +
+    '）' +
+    (value.workspaceId ? '，workspaceId=' + value.workspaceId : '') +
+    (value.created ? '：本次新建。' : '：未新建。')
+  );
+}
+
+/**
+ * Workspace-create tool definition: register one Workspace through the official
+ * Workspace Remote (not just mkdir), then apply the requested name.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function workspaceToolDefinition(ctx) {
+  return {
+    name: WORKSPACE_TOOL,
+    description:
+      '注册一个新工作区（走官方 workspaceRegistry/workspaceController，不是只 mkdir）。参数 { name, path, dryRun? }：path 必须已存在（不会自动创建），会规范化大小写/斜杠；同名同路径幂等返回 created:false；同名不同路径、或路径已被其他名称的工作区占用会报 workspace-conflict（不会修改已有工作区）；dryRun 只校验不写入。返回 {workspaceId,name,path,created,dryRun}。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['name', 'path'],
+      properties: {
+        name: {
+          type: 'string',
+          description: '工作区名称（非空；DSH 名称唯一）。',
+        },
+        path: {
+          type: 'string',
+          description: '工作区目录绝对路径（必须已存在；不会自动创建）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验名称/路径与冲突，不写入任何注册。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspaceId: { type: 'string' },
+          name: { type: 'string' },
+          path: { type: 'string' },
+          created: { type: 'boolean' },
+          dryRun: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => textBlock(formatWorkspaceResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
+      if (name.length === 0) throw toolError('invalid-name', 'name 不能为空');
+      const dryRun = input.dryRun === true;
+      const absolute = requireWorkspaceDirectory(input.path);
+      const registry = ctx.get('workspaceRegistry');
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : [];
+      const pathKey = directoryKey(absolute);
+      const nameMatch = workspaces.find((workspace) => String(workspace.title || '').trim() === name);
+      const pathMatch = workspaces.find((workspace) => typeof workspace.path === 'string' && directoryKey(workspace.path) === pathKey);
+      if (nameMatch !== undefined) {
+        if (typeof nameMatch.path === 'string' && directoryKey(nameMatch.path) === pathKey) {
+          return {
+            workspaceId: String(nameMatch.id || nameMatch.workspaceId || ''),
+            name: String(nameMatch.title || name),
+            path: String(nameMatch.path || absolute),
+            created: false,
+            dryRun,
+          };
+        }
+        throw toolError(
+          'workspace-conflict',
+          '工作区名称「' + name + '」已被另一个路径使用：' + String(nameMatch.path || '') + '；不会修改已有工作区',
+        );
+      }
+      if (pathMatch !== undefined) {
+        throw toolError(
+          'workspace-conflict',
+          '路径已被工作区「' + String(pathMatch.title || '') + '」注册（' + String(pathMatch.path || absolute) + '）；本工具不会改名/修改已有工作区',
+        );
+      }
+      if (dryRun) return { workspaceId: '', name, path: absolute, created: false, dryRun: true };
+      const controller = ctx.get('workspaceController');
+      if (!controller || typeof controller.create !== 'function') {
+        throw toolError('workspace-unavailable', 'Workspace Remote 不可用，无法注册工作区');
+      }
+      let created;
+      try {
+        created = await controller.create({ path: absolute });
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        if (/invalid-path|not-found|ENOENT/i.test(detail)) throw toolError('path-not-found', '注册工作区失败（路径无效或不存在）：' + detail);
+        throw toolError('workspace-create-failed', '注册工作区失败：' + detail);
+      }
+      const workspace = created && created.workspace ? created.workspace : undefined;
+      const workspaceId = String((workspace && (workspace.workspaceId || workspace.id)) || '');
+      if (!workspaceId) throw toolError('workspace-create-failed', '注册工作区未返回 workspaceId');
+      if (created.created !== true) {
+        const actualTitle = String(workspace.title || '').trim();
+        if (actualTitle === name) {
+          return { workspaceId, name: actualTitle, path: String(workspace.path || absolute), created: false, dryRun: false };
+        }
+        throw toolError(
+          'workspace-conflict',
+          '该路径已被工作区「' + actualTitle + '」注册；不会修改已有工作区（如需改名请使用 DSH 工作区重命名）',
+        );
+      }
+      let finalName = String(workspace.title || '').trim();
+      if (finalName !== name) {
+        if (typeof controller.rename !== 'function') {
+          throw toolError('workspace-rename-failed', '工作区已创建（' + workspaceId + '）但 Remote 不支持改名；当前名称为「' + finalName + '」');
+        }
+        try {
+          await controller.rename({ workspaceId, title: name });
+          finalName = name;
+        } catch (error) {
+          const detail = error && error.message ? error.message : String(error);
+          throw toolError('workspace-rename-failed', '工作区已创建（' + workspaceId + '）但命名失败：' + detail);
+        }
+      }
+      return { workspaceId, name: finalName, path: String(workspace.path || absolute), created: true, dryRun: false };
+    },
+  };
+}
+
+/** Load the durable deleted-Session tombstones (best effort; missing = empty). */
+function loadTombstones() {
+  try {
+    const parsed = JSON.parse(readFileSync(TOMBSTONE_FILE, 'utf8'));
+    const ids = parsed && Array.isArray(parsed.ids) ? parsed.ids : [];
+    return new Set(ids.filter((id) => typeof id === 'string' && id.length > 0));
+  } catch (error) {
+    return new Set();
+  }
+}
+
+/** Persist the deleted-Session tombstones atomically. */
+function saveTombstones(tombstones) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    const payload = JSON.stringify({ version: 1, ids: [...tombstones].sort() }, null, 2) + '\n';
+    const temporary = TOMBSTONE_FILE + '.tmp';
+    writeFileSync(temporary, payload, 'utf8');
+    renameSync(temporary, TOMBSTONE_FILE);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+/** Remember one permanently deleted Session id. */
+function addTombstone(sessionId) {
+  const tombstones = loadTombstones();
+  if (tombstones.has(sessionId)) return;
+  tombstones.add(sessionId);
+  saveTombstones(tombstones);
+}
+
+/** Every Session id with a real `session.v4.jsonl.zstd` store below `<DSH_HOME>/sessions`. */
+function readStoredSessionIds() {
+  const stored = new Set();
+  let buckets = [];
+  try {
+    buckets = readdirSync(SESSIONS_ROOT, { withFileTypes: true });
+  } catch (error) {
+    return stored;
+  }
+  for (const bucket of buckets) {
+    if (!bucket.isDirectory()) continue;
+    const bucketPath = join(SESSIONS_ROOT, bucket.name);
+    let sessions = [];
+    try {
+      sessions = readdirSync(bucketPath, { withFileTypes: true });
+    } catch (error) {
+      continue;
+    }
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue;
+      if (existsSync(join(bucketPath, session.name, 'session.v4.jsonl.zstd'))) stored.add(session.name);
+    }
+  }
+  return stored;
+}
+
+/** Remove one Session's derived projection cache after permanent deletion. */
+function removeProjectionCache(sessionId) {
+  for (const file of [join(PROJ_CACHE_DIR, sessionId + '.json'), join(PROJ_CACHE_DIR, sessionId)]) {
+    try {
+      if (existsSync(file)) rmSync(file, { recursive: true, force: true });
+    } catch (error) {
+      // derived cache; best effort
+    }
+  }
+}
+
+/** Best-effort removal of one deleted Session id from DSH's durable workspace index. */
+function removeSessionFromWorkspaceIndex(sessionId) {
+  let index;
+  try {
+    index = JSON.parse(readFileSync(WORKSPACE_INDEX_FILE, 'utf8'));
+  } catch (error) {
+    return;
+  }
+  let changed = false;
+  const global = index && index.global;
+  if (global && typeof global === 'object') {
+    for (const key of ['archivedSessionIds', 'pinnedSessionIds']) {
+      if (Array.isArray(global[key]) && global[key].includes(sessionId)) {
+        global[key] = global[key].filter((id) => id !== sessionId);
+        changed = true;
+      }
+    }
+  }
+  const workspaces = index && index.tables && index.tables.workspaces;
+  if (workspaces && typeof workspaces === 'object') {
+    for (const workspace of Object.values(workspaces)) {
+      if (workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) {
+        workspace.sessionIds = workspace.sessionIds.filter((id) => id !== sessionId);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return;
+  try {
+    const temporary = WORKSPACE_INDEX_FILE + '.session-comm.tmp';
+    writeFileSync(temporary, JSON.stringify(index), 'utf8');
+    renameSync(temporary, WORKSPACE_INDEX_FILE);
+  } catch (error) {
+    // DSH may rewrite its index later; the tombstone still protects the plugin surface.
+  }
+}
+function resolveWorkspace(workspaces, raw) {
+  const wanted = String(raw || '').trim();
+  if (wanted.length === 0) throw toolError('workspace-required', 'workspace 不能为空');
+  const byId = workspaces.find((workspace) => String(workspace.id || workspace.workspaceId || '') === wanted);
+  if (byId !== undefined) return byId;
+  const exact = workspaces.filter((workspace) => String(workspace.title || '').trim() === wanted);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) {
+    throw toolError('workspace-ambiguous', '工作区「' + wanted + '」匹配到多个，请改用 workspaceId：' + exact.map((workspace) => String(workspace.id || workspace.workspaceId || '')).join(', '));
+  }
+  const lower = wanted.toLowerCase();
+  const insensitive = workspaces.filter((workspace) => String(workspace.title || '').trim().toLowerCase() === lower);
+  if (insensitive.length === 1) return insensitive[0];
+  if (insensitive.length > 1) {
+    throw toolError('workspace-ambiguous', '工作区「' + wanted + '」匹配到多个，请改用 workspaceId：' + insensitive.map((workspace) => String(workspace.id || workspace.workspaceId || '')).join(', '));
+  }
+  const names = workspaces.map((workspace) => String(workspace.title || '')).filter(Boolean).sort().slice(0, 20);
+  throw toolError('workspace-not-found', '找不到工作区「' + wanted + '」；现有工作区：' + (names.join(', ') || '(none)'));
+}
+
+/** Format one workspace rename result. */
+function formatWorkspaceRenameResult(value) {
+  return '工作区已重命名为「' + value.name + '」（workspaceId=' + value.workspaceId + '）。';
+}
+
+/** Format one workspace delete result. */
+function formatWorkspaceDeleteResult(value) {
+  return '已删除工作区注册 ' + value.workspaceId + '（目录与其中会话保留，未删除）。';
+}
+
+/**
+ * Workspace-rename tool definition: rename one registered Workspace through the official Remote.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function workspaceRenameToolDefinition(ctx) {
+  return {
+    name: WORKSPACE_RENAME_TOOL,
+    description:
+      '重命名一个已注册工作区（走官方 workspaceController.rename，只改名称）。{ workspace, newName }：workspace 可传名称或 workspaceId；重名会报 workspace-conflict；不存在报 workspace-not-found；不会修改目录与会话。返回 {workspaceId,name}。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['workspace', 'newName'],
+      properties: {
+        workspace: { type: 'string', description: '工作区名称或 workspaceId。' },
+        newName: { type: 'string', description: '新的工作区名称（非空、唯一）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspaceId: { type: 'string' },
+          name: { type: 'string' },
+        },
+      },
+      render: (_args, value) => textBlock(formatWorkspaceRenameResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const name = typeof input.newName === 'string' ? input.newName.trim() : '';
+      if (name.length === 0) throw toolError('invalid-name', 'newName 不能为空');
+      const registry = ctx.get('workspaceRegistry');
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : [];
+      const workspace = resolveWorkspace(workspaces, input.workspace);
+      const workspaceId = String(workspace.id || workspace.workspaceId || '');
+      if (String(workspace.title || '').trim() === name) return { workspaceId, name };
+      const controller = ctx.get('workspaceController');
+      if (!controller || typeof controller.rename !== 'function') {
+        throw toolError('workspace-unavailable', 'Workspace Remote 不可用，无法重命名工作区');
+      }
+      try {
+        const renamed = await controller.rename({ workspaceId, title: name });
+        const view = renamed && renamed.workspace ? renamed.workspace : undefined;
+        return { workspaceId, name: String((view && view.title) || name) };
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        if (/name-conflict|already in use/i.test(detail)) throw toolError('workspace-conflict', '工作区名称「' + name + '」已被使用：' + detail);
+        if (/not-found/i.test(detail)) throw toolError('workspace-not-found', '工作区不存在：' + detail);
+        throw toolError('workspace-rename-failed', '重命名工作区失败：' + detail);
+      }
+    },
+  };
+}
+
+/**
+ * Workspace-delete tool definition: remove one Workspace registration (never the directory).
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function workspaceDeleteToolDefinition(ctx) {
+  return {
+    name: WORKSPACE_DELETE_TOOL,
+    description:
+      '删除一个工作区注册（走官方 workspaceController.delete；只删注册，不删目录，也不删除会话）。{ workspace, confirm? }：workspace 可传名称或 workspaceId；存在运行中会话时拒绝（workspace-active）；工作区下仍有会话时需显式 confirm:true（否则 confirm-required，提示会话数）。返回 {workspaceId,deleted}。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['workspace'],
+      properties: {
+        workspace: { type: 'string', description: '工作区名称或 workspaceId。' },
+        confirm: { type: 'boolean', description: '工作区下仍有会话时必须显式 true（只移除注册，会话/目录保留）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspaceId: { type: 'string' },
+          deleted: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => textBlock(formatWorkspaceDeleteResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const registry = ctx.get('workspaceRegistry');
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : [];
+      const workspace = resolveWorkspace(workspaces, input.workspace);
+      const workspaceId = String(workspace.id || workspace.workspaceId || '');
+      const workspaceTitle = String(workspace.title || '');
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const members = catalog.rows.filter((row) => row.workspaceId === workspaceId);
+      const running = members.filter((row) => row.running);
+      if (running.length > 0) {
+        throw toolError(
+          'workspace-active',
+          '工作区「' + workspaceTitle + '」下存在运行中会话（' + running.map((row) => row.sessionId).join(', ') + '），拒绝删除注册；请先结束/归档这些会话',
+        );
+      }
+      const memberCount = Math.max(members.length, Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0);
+      if (memberCount > 0 && input.confirm !== true) {
+        throw toolError(
+          'confirm-required',
+          '工作区「' + workspaceTitle + '」下仍有 ' + memberCount + ' 个会话；删除只移除工作区注册（不删目录、不删会话），如确认请传 confirm:true',
+        );
+      }
+      const controller = ctx.get('workspaceController');
+      if (!controller || typeof controller.delete !== 'function') {
+        throw toolError('workspace-unavailable', 'Workspace Remote 不可用，无法删除工作区');
+      }
+      try {
+        const deleted = await controller.delete({ workspaceId });
+        return { workspaceId, deleted: true };
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        if (/not-found/i.test(detail)) throw toolError('workspace-not-found', '工作区不存在：' + detail);
+        throw toolError('workspace-delete-failed', '删除工作区失败：' + detail);
+      }
+    },
+  };
+}
+
 /** Register all tools in the current (global or agent-scoped) context. */
 function registerToolDefinitions(ctx) {
   return [
     ctx.tools.register(listToolDefinition(ctx)),
     ctx.tools.register(ensureToolDefinition(ctx)),
     ctx.tools.register(sendToolDefinition(ctx)),
+    ctx.tools.register(deleteToolDefinition(ctx)),
+    ctx.tools.register(renameToolDefinition(ctx)),
+    ctx.tools.register(forkToolDefinition(ctx)),
+    ctx.tools.register(workspaceToolDefinition(ctx)),
+    ctx.tools.register(workspaceRenameToolDefinition(ctx)),
+    ctx.tools.register(workspaceDeleteToolDefinition(ctx)),
   ];
 }
 
@@ -1464,6 +2141,12 @@ function registerToolDefinitions(ctx) {
  * @param ctx - Host context.
  */
 export function apply(ctx) {
+  // Reconcile durable tombstones with derived surfaces on every (re)load: the Host may
+  // rewrite its workspace index from memory after a deletion, so redo this best-effort sync.
+  for (const id of loadTombstones()) {
+    removeProjectionCache(id);
+    removeSessionFromWorkspaceIndex(id);
+  }
   /** Explicit on/off overrides; without an override root Sessions default on, subagents default off. */
   const toolState = loadToolState();
   const isEnabled = (agent) => {
@@ -1501,7 +2184,17 @@ export function apply(ctx) {
     if (agentCtx === undefined) return false;
     const disposers = [];
     try {
-      for (const tool of [listToolDefinition(ctx), ensureToolDefinition(ctx), sendToolDefinition(ctx), deleteToolDefinition(ctx)]) {
+      for (const tool of [
+        listToolDefinition(ctx),
+        ensureToolDefinition(ctx),
+        sendToolDefinition(ctx),
+        deleteToolDefinition(ctx),
+        renameToolDefinition(ctx),
+        forkToolDefinition(ctx),
+        workspaceToolDefinition(ctx),
+        workspaceRenameToolDefinition(ctx),
+        workspaceDeleteToolDefinition(ctx),
+      ]) {
         disposers.push(agentCtx.tools.register(tool));
       }
       scopedTools.set(id, () => {
@@ -1540,7 +2233,17 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const disposers = [];
-    for (const tool of [listToolDefinition(ctx), ensureToolDefinition(ctx), sendToolDefinition(ctx), deleteToolDefinition(ctx)]) {
+    for (const tool of [
+      listToolDefinition(ctx),
+      ensureToolDefinition(ctx),
+      sendToolDefinition(ctx),
+      deleteToolDefinition(ctx),
+      renameToolDefinition(ctx),
+      forkToolDefinition(ctx),
+      workspaceToolDefinition(ctx),
+      workspaceRenameToolDefinition(ctx),
+      workspaceDeleteToolDefinition(ctx),
+    ]) {
       disposers.push(ctx.tools.register(tool, { when: (context) => isEnabled(context.agent) }));
     }
     return () => {

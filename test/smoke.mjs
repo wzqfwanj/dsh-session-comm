@@ -248,12 +248,15 @@ const registerCtx = {
 };
 mod.apply(registerCtx);
 
-assert.equal(registered.length, 2, 'two slot contributions');
+assert.equal(registered.length, 3, 'three slot contributions');
 assert.equal(registered[0].options.name, 'conversation.input.left');
 assert.equal(registered[0].options.id, 'session-comm');
 assert.equal(typeof registered[0].component, 'function');
 assert.equal(registered[1].options.name, 'shell.overlay');
 assert.equal(typeof registered[1].component, 'function');
+assert.equal(registered[2].options.name, 'conversation.chat.commandview');
+assert.equal(registered[2].options.key, 'sessioncomm', 'the /sessioncomm command rows are hidden by key');
+assert.equal(registered[2].component(), null, 'the keyed renderer renders nothing');
 assert.equal(effects.length, 2, 'stylesheet and dictionaries effects installed');
 for (const [, dispose] of effects) {
   if (typeof dispose === 'function') dispose();

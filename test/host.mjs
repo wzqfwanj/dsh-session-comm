@@ -19,6 +19,11 @@ const LIST_TOOL = 'session_comm_list';
 const ENSURE_TOOL = 'session_comm_ensure';
 const SEND_TOOL = 'session_comm_send';
 const DELETE_TOOL = 'session_comm_delete';
+const RENAME_TOOL = 'session_comm_rename';
+const FORK_TOOL = 'session_comm_fork';
+const WORKSPACE_TOOL = 'session_comm_workspace_create';
+const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
+const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 
 /** Minimal structural validation of the declared tool output schema. */
 function validateAgainstSchema(schema, value, path = 'value') {
@@ -55,6 +60,12 @@ const catalogItems = [
   { sessionId: 'arch1', cwd: 'C:\\w1', updatedAt: 15, running: false, blank: false, projections: { values: { title: '旧会话' } } },
 ];
 
+const writeTestSessionStorage = (sessionId) => {
+  const dir = join(TEMP_HOME, 'sessions', 'test-bucket', sessionId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), 'test', 'utf8');
+};
+
 /** Build one fake Host context with fresh registries and call log. */
 function createHost(options = {}) {
   const tools = [];
@@ -68,6 +79,8 @@ function createHost(options = {}) {
   const sessionEvents = { records: [] };
   const createCalls = [];
   const renameCalls = [];
+  let forkCounter = 0;
+  let workspaceCounter = 0;
   const archivedSessionIds = ['arch1'];
   const workspaces = [
     {
@@ -103,6 +116,12 @@ function createHost(options = {}) {
       },
     },
   });
+  const ensureSessionDir = (id) => {
+    const dir = join(TEMP_HOME, 'sessions', 'test-bucket', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), 'test', 'utf8');
+  };
+  for (const item of catalogItems) ensureSessionDir(item.sessionId);
   for (const id of options.agentIds ?? []) liveAgents.push(makeAgent(id));
   const services = {
     sessionController: {
@@ -123,6 +142,7 @@ function createHost(options = {}) {
         const cwd = workspace !== undefined ? workspace.path : request.cwd;
         const sessionId = 'created-' + createCalls.length;
         catalogItems.push({ sessionId, cwd, updatedAt: 100 + createCalls.length, running: false, blank: true, projections: { values: {} } });
+        ensureSessionDir(sessionId);
         if (workspace !== undefined) workspace.sessionIds.push(sessionId);
         return { sessionId };
       },
@@ -132,6 +152,26 @@ function createHost(options = {}) {
         if (item === undefined) throw new Error('session not found');
         item.projections = { values: { title: String(request.title) } };
         return { title: String(request.title), seq: 1 };
+      },
+      fork: async (request) => {
+        if (request.sessionId === 'forkfail') throw new Error('session/fork-unavailable source has no completed turn');
+        const source = findItem(request.sessionId);
+        if (source === undefined) throw new Error('session/not-found');
+        forkCounter += 1;
+        const sessionId = 'forked-' + forkCounter;
+        catalogItems.push({
+          ...source,
+          sessionId,
+          updatedAt: 300 + forkCounter,
+          projections: { values: { ...(source.projections && source.projections.values ? source.projections.values : {}) } },
+        });
+        ensureSessionDir(sessionId);
+        for (const workspace of workspaces) {
+          if (workspace.sessionIds.includes(request.sessionId) && !workspace.sessionIds.includes(sessionId)) {
+            workspace.sessionIds.push(sessionId);
+          }
+        }
+        return { sessionId };
       },
     },
     workspaceRegistry: {
@@ -143,6 +183,31 @@ function createHost(options = {}) {
       archiveSession: async ({ sessionId }) => {
         if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId);
         return { archivedSessionIds: [...archivedSessionIds] };
+      },
+      create: async ({ path: createdPath }) => {
+        const key = String(createdPath).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+        const existing = workspaces.find((workspace) => String(workspace.path).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() === key);
+        if (existing !== undefined) {
+          return { workspace: { workspaceId: existing.id, path: existing.path, title: existing.title }, created: false };
+        }
+        workspaceCounter += 1;
+        const id = 'ws-created-' + workspaceCounter;
+        const title = String(createdPath).split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+        workspaces.push({ id, title, path: createdPath, sessionIds: [] });
+        return { workspace: { workspaceId: id, path: createdPath, title, sessionIds: [] }, created: true };
+      },
+      rename: async ({ workspaceId, title }) => {
+        const workspace = workspaces.find((candidate) => String(candidate.id) === String(workspaceId));
+        if (workspace === undefined) throw new Error('workspace not found');
+        if (workspaces.some((candidate) => candidate !== workspace && candidate.title === title)) throw new Error('Workspace name is already in use');
+        workspace.title = title;
+        return { workspace: { workspaceId: workspace.id, path: workspace.path, title, sessionIds: workspace.sessionIds } };
+      },
+      delete: async ({ workspaceId }) => {
+        const index = workspaces.findIndex((candidate) => String(candidate.id) === String(workspaceId));
+        if (index === -1) throw new Error('workspace/not-found');
+        workspaces.splice(index, 1);
+        return { deleted: true };
       },
     },
     sessionQuery: { listSessions: async () => [] },
@@ -188,6 +253,11 @@ function createHost(options = {}) {
   const ensureTool = tools.find((entry) => entry.definition.name === ENSURE_TOOL);
   const sendTool = tools.find((entry) => entry.definition.name === SEND_TOOL);
   const deleteTool = tools.find((entry) => entry.definition.name === DELETE_TOOL);
+  const renameTool = tools.find((entry) => entry.definition.name === RENAME_TOOL);
+  const forkTool = tools.find((entry) => entry.definition.name === FORK_TOOL);
+  const workspaceTool = tools.find((entry) => entry.definition.name === WORKSPACE_TOOL);
+  const workspaceRenameTool = tools.find((entry) => entry.definition.name === WORKSPACE_RENAME_TOOL);
+  const workspaceDeleteTool = tools.find((entry) => entry.definition.name === WORKSPACE_DELETE_TOOL);
   return {
     ctx,
     tools,
@@ -198,6 +268,11 @@ function createHost(options = {}) {
     ensureTool,
     sendTool,
     deleteTool,
+    renameTool,
+    forkTool,
+    workspaceTool,
+    workspaceRenameTool,
+    workspaceDeleteTool,
     listeners,
     emit,
     liveAgents,
@@ -215,12 +290,17 @@ assert.ok(inject.includes('tools') && inject.includes('commands'), 'host injects
 const host = createHost();
 assert.deepEqual(
   host.tools.map((entry) => entry.definition.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
   'all Session tools registered',
 );
 assert.equal(typeof host.listTool.options.when, 'function', 'tools are step-gated');
 assert.equal(typeof host.ensureTool.options.when, 'function');
 assert.equal(typeof host.sendTool.options.when, 'function');
+assert.equal(typeof host.renameTool.options.when, 'function');
+assert.equal(typeof host.forkTool.options.when, 'function');
+assert.equal(typeof host.workspaceTool.options.when, 'function');
+assert.equal(typeof host.workspaceRenameTool.options.when, 'function');
+assert.equal(typeof host.workspaceDeleteTool.options.when, 'function');
 assert.equal(host.commands.length, 1, 'toggle command registered');
 assert.equal(host.commands[0].name, 'sessioncomm');
 assert.equal(typeof host.commands[0].handler, 'function');
@@ -259,21 +339,21 @@ host.commands[0].handler({ agent: subAgent, rawInput: 'off' });
 const startupHost = createHost({ agentIds: ['s1'] });
 assert.deepEqual(
   startupHost.scopedRegistered.map((entry) => entry.sessionId + ':' + entry.name).sort(),
-  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_list', 's1:session_comm_send'],
+  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
   'plugin load installs scoped tools for a default-on live agent',
 );
 
 // Toggling off/on a live agent refreshes its scoped tools immediately.
 const scopedHost = createHost({ agentIds: ['s2'] });
 const liveS2 = scopedHost.liveAgents.find((value) => String(value.id) === 's2');
-assert.equal(scopedHost.scopedRegistered.length, 4, 'default-on live agent gets scoped tools at load');
+assert.equal(scopedHost.scopedRegistered.length, 9, 'default-on live agent gets scoped tools at load');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
-assert.equal(scopedHost.scopedDisposed.length, 4, 'turning the switch off removes the scoped tools');
+assert.equal(scopedHost.scopedDisposed.length, 9, 'turning the switch off removes the scoped tools');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'on' });
-assert.equal(scopedHost.scopedRegistered.length, 8, 'turning the switch on re-registers the scoped tools');
+assert.equal(scopedHost.scopedRegistered.length, 18, 'turning the switch on re-registers the scoped tools');
 assert.deepEqual(
-  scopedHost.scopedRegistered.slice(-4).map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+  scopedHost.scopedRegistered.slice(-9).map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
 );
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
 
@@ -284,11 +364,11 @@ lateHost.liveAgents.push(lateAgent);
 lateHost.emit('agent/created', { agent: lateAgent });
 assert.deepEqual(
   lateHost.scopedRegistered.filter((entry) => entry.sessionId === 's3').map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
   'agent/created installs scoped tools for a default-on Session',
 );
 lateHost.emit('agent/disposed', { agent: lateAgent });
-assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 4, 'agent disposal removes scoped tools');
+assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 9, 'agent disposal removes scoped tools');
 
 const exec = { agent, signal: new AbortController().signal };
 
@@ -441,6 +521,7 @@ assert.equal(host.promptCalls.at(-1).request.sessionId, cwdEnsure.sessionId);
 
 // An older cwd-created orphan with the same title is adopted instead of duplicated.
 catalogItems.push({ sessionId: 'orphan1', cwd: TEMP_HOME, updatedAt: 90, running: false, blank: true, projections: { values: { title: '孤儿任务' } } });
+writeTestSessionStorage('orphan1');
 const adopted = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '孤儿任务' }, exec);
 assert.equal(adopted.created, false, 'an existing orphan is reused instead of duplicated');
 assert.equal(adopted.sessionId, 'orphan1');
@@ -452,6 +533,7 @@ assert.equal(adoptedList.sessions[0].label, '通用 / 孤儿任务');
 // With both an attached Session and an orphan of the same title, the attached one wins.
 const dup = await host.ensureTool.definition.execute({ workspace: '通用', title: '重复任务' }, exec);
 catalogItems.push({ sessionId: 'orphan2', cwd: TEMP_HOME, updatedAt: 91, running: false, blank: true, projections: { values: { title: '重复任务' } } });
+writeTestSessionStorage('orphan2');
 const dupAgain = await host.ensureTool.definition.execute({ workspace: '通用', title: '重复任务' }, exec);
 assert.equal(dupAgain.created, false);
 assert.equal(dupAgain.sessionId, dup.sessionId, 'the attached match is preferred');
@@ -692,6 +774,164 @@ const auditText = readFileSync(CLEANUP_LOG, 'utf8');
 assert.ok(auditText.includes('"callerSessionId":"s1"'));
 assert.ok(auditText.includes('"mode":"archive"'));
 assert.ok(auditText.includes('"mode":"delete"'));
+
+// --- storage health: missing store, tombstones, residue cleanup ------------
+catalogItems.push({ sessionId: 'ghost1', cwd: TEMP_HOME, updatedAt: 84, running: false, projections: { values: { title: '幽灵会话' } } });
+const ghostList = await host.listTool.definition.execute({ title: '幽灵会话' }, exec);
+assert.equal(ghostList.sessions[0].storage, 'missing');
+assert.equal(ghostList.sessions[0].injectable, false);
+assert.equal(ghostList.sessions[0].reason, 'storage-missing');
+await assert.rejects(
+  () => host.sendTool.definition.execute({ session: 'ghost1', message: 'x' }, exec),
+  /session-storage-missing/,
+  'send refuses a Session whose storage is missing',
+);
+await assert.rejects(
+  () => host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '幽灵会话' }, exec),
+  /session-storage-missing/,
+  'ensure refuses to reuse an empty shell',
+);
+const ghostRecreated = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '幽灵会话', on_missing: 'create' }, exec);
+assert.equal(ghostRecreated.created, true, 'on_missing:create creates instead of reusing the empty shell');
+assert.notEqual(ghostRecreated.sessionId, 'ghost1');
+
+// Permanent delete: archive first, tombstone, projcache + workspace index cleanup.
+catalogItems.push({ sessionId: 'del2', cwd: TEMP_HOME, updatedAt: 85, running: false, projections: { values: { title: '删除重建' } } });
+writeTestSessionStorage('del2');
+mkdirSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions'), { recursive: true });
+writeFileSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions', 'del2.json'), '{}', 'utf8');
+writeFileSync(
+  join(TEMP_HOME, 'storages', 'workspace.json'),
+  JSON.stringify({
+    unit: { name: 'workspace', version: 2 },
+    global: { initialized: true, workspaceIds: [], archivedSessionIds: ['del2'], pinnedSessionIds: [] },
+    tables: { workspaces: { w1: { path: TEMP_HOME, title: '通用', sessionIds: ['del2'] } } },
+  }),
+  'utf8',
+);
+const deletedResidue = await host.deleteTool.definition.execute({ session: 'del2', mode: 'delete', confirm: true }, exec);
+assert.equal(deletedResidue.results[0].ok, true);
+const tombstones = JSON.parse(readFileSync(join(TEMP_HOME, 'session-comm', 'tombstones.json'), 'utf8'));
+assert.ok(tombstones.ids.includes('del2'), 'deleted Session id is tombstoned');
+assert.equal(existsSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions', 'del2.json')), false, 'projcache is removed');
+const syncedWorkspace = JSON.parse(readFileSync(join(TEMP_HOME, 'storages', 'workspace.json'), 'utf8'));
+assert.equal(JSON.stringify(syncedWorkspace).includes('del2'), false, 'workspace index no longer references the id');
+const deletedList = await host.listTool.definition.execute({ title: '删除重建' }, exec);
+assert.equal(deletedList.total, 0, 'tombstoned Sessions are hidden from list');
+const recreatedAfterDelete = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '删除重建' }, exec);
+assert.equal(recreatedAfterDelete.created, true, 'a tombstoned id is not reused by ensure');
+assert.notEqual(recreatedAfterDelete.sessionId, 'del2');
+
+// --- rename / fork tools ---------------------------------------------------
+catalogItems.push(
+  { sessionId: 'ren1', cwd: TEMP_HOME, updatedAt: 95, running: false, projections: { values: { title: '改名对象' } } },
+  { sessionId: 'forkfail', cwd: TEMP_HOME, updatedAt: 96, running: false, projections: { values: { title: '无法分支' } } },
+);
+makeSessionDir('ren1');
+makeSessionDir('forkfail');
+
+const renamed = await host.renameTool.definition.execute({ session: '改名对象', title: '改名后的标题' }, exec);
+assert.equal(renamed.sessionId, 'ren1');
+assert.equal(renamed.title, '改名后的标题');
+assert.equal(renamed.seq, 1);
+assert.deepEqual(validateAgainstSchema(host.renameTool.definition.output.schema, renamed), [], 'rename output matches its declared schema');
+const renamedList = await host.listTool.definition.execute({ query: '改名后的标题' }, exec);
+assert.equal(renamedList.sessions[0].sessionId, 'ren1', 'list shows the new title');
+assert.equal(renamedList.sessions[0].title, '改名后的标题');
+await assert.rejects(() => host.renameTool.definition.execute({ session: '不存在的会话', title: 'x' }, exec), /session-not-found/);
+await assert.rejects(() => host.renameTool.definition.execute({ session: 'ren1', title: '   ' }, exec), /title-invalid/);
+
+const forked = await host.forkTool.definition.execute({ session: 'ren1', title: '分支标题' }, exec);
+assert.equal(forked.sourceSessionId, 'ren1');
+assert.ok(forked.newSessionId.startsWith('forked-'), 'fork returns the new session id');
+assert.equal(forked.title, '分支标题');
+assert.deepEqual(validateAgainstSchema(host.forkTool.definition.output.schema, forked), [], 'fork output matches its declared schema');
+const sourceAfterFork = await host.listTool.definition.execute({ query: '改名后的标题' }, exec);
+assert.equal(sourceAfterFork.sessions[0].sessionId, 'ren1', 'the source Session keeps its title');
+const forkRow = await host.listTool.definition.execute({ query: '分支标题' }, exec);
+assert.equal(forkRow.sessions[0].sessionId, forked.newSessionId, 'the forked Session is listed under the new title');
+assert.equal(forkRow.sessions[0].title, '分支标题');
+await assert.rejects(() => host.forkTool.definition.execute({ session: 'forkfail', title: 'x' }, exec), /fork-unavailable/);
+await assert.rejects(() => host.forkTool.definition.execute({ session: 'ren1', title: 'x', atSeq: -1 }, exec), /invalid-arguments/);
+
+// --- workspace create tool -------------------------------------------------
+mkdirSync(join(TEMP_HOME, 'ws-new'), { recursive: true });
+mkdirSync(join(TEMP_HOME, 'ws-other'), { recursive: true });
+const workspaceCountBefore = host.workspaces.length;
+const dryWorkspace = await host.workspaceTool.definition.execute({ name: '新工作区', path: join(TEMP_HOME, 'ws-new'), dryRun: true }, exec);
+assert.equal(dryWorkspace.dryRun, true);
+assert.equal(dryWorkspace.created, false);
+assert.equal(dryWorkspace.workspaceId, '');
+assert.equal(host.workspaces.length, workspaceCountBefore, 'dryRun writes nothing');
+
+const createdWorkspace = await host.workspaceTool.definition.execute({ name: '新工作区', path: join(TEMP_HOME, 'ws-new') }, exec);
+assert.equal(createdWorkspace.created, true);
+assert.equal(createdWorkspace.name, '新工作区');
+assert.ok(createdWorkspace.workspaceId.startsWith('ws-created-'));
+assert.ok(host.workspaces.some((workspace) => workspace.title === '新工作区'));
+assert.deepEqual(validateAgainstSchema(host.workspaceTool.definition.output.schema, createdWorkspace), [], 'workspace output matches its declared schema');
+
+const sameWorkspace = await host.workspaceTool.definition.execute({ name: '新工作区', path: join(TEMP_HOME, 'ws-new') }, exec);
+assert.equal(sameWorkspace.created, false, 'same name + same path is idempotent');
+assert.equal(sameWorkspace.workspaceId, createdWorkspace.workspaceId);
+await assert.rejects(
+  () => host.workspaceTool.definition.execute({ name: '新工作区', path: join(TEMP_HOME, 'ws-other') }, exec),
+  /workspace-conflict/,
+  'same name + different path conflicts',
+);
+await assert.rejects(
+  () => host.workspaceTool.definition.execute({ name: '另一个工作区', path: join(TEMP_HOME, 'ws-new') }, exec),
+  /workspace-conflict/,
+  'an occupied path conflicts instead of renaming the existing Workspace',
+);
+await assert.rejects(
+  () => host.workspaceTool.definition.execute({ name: '缺失目录', path: join(TEMP_HOME, 'missing-ws') }, exec),
+  /path-not-found/,
+  'a missing path is rejected (never auto-created)',
+);
+const wsSession = await host.ensureTool.definition.execute({ workspace: '新工作区', title: '工作区会话' }, exec);
+assert.equal(wsSession.created, true, 'ensure can create a Session inside the new Workspace');
+const wsList = await host.listTool.definition.execute({ workspace: '新工作区' }, exec);
+assert.equal(wsList.sessions[0].workspace, '新工作区');
+
+// --- workspace rename / delete --------------------------------------------
+const wsRenamed = await host.workspaceRenameTool.definition.execute({ workspace: '新工作区', newName: '改名工作区' }, exec);
+assert.equal(wsRenamed.workspaceId, createdWorkspace.workspaceId);
+assert.equal(wsRenamed.name, '改名工作区');
+assert.ok(host.workspaces.some((workspace) => workspace.title === '改名工作区'));
+assert.deepEqual(validateAgainstSchema(host.workspaceRenameTool.definition.output.schema, wsRenamed), [], 'workspace rename output matches its declared schema');
+await assert.rejects(
+  () => host.workspaceRenameTool.definition.execute({ workspace: '改名工作区', newName: '通用' }, exec),
+  /workspace-conflict/,
+  'renaming to an existing Workspace name conflicts',
+);
+await assert.rejects(
+  () => host.workspaceRenameTool.definition.execute({ workspace: '不存在的ws', newName: 'x' }, exec),
+  /workspace-not-found/,
+);
+
+await assert.rejects(
+  () => host.workspaceDeleteTool.definition.execute({ workspace: '改名工作区' }, exec),
+  /confirm-required/,
+  'deleting a Workspace that still owns Sessions requires confirm',
+);
+const wsMember = catalogItems.find((item) => item.sessionId === wsSession.sessionId);
+wsMember.running = true;
+await assert.rejects(
+  () => host.workspaceDeleteTool.definition.execute({ workspace: '改名工作区', confirm: true }, exec),
+  /workspace-active/,
+  'a Workspace with a running Session is refused',
+);
+wsMember.running = false;
+const wsDeleted = await host.workspaceDeleteTool.definition.execute({ workspace: '改名工作区', confirm: true }, exec);
+assert.equal(wsDeleted.deleted, true);
+assert.equal(host.workspaces.some((workspace) => workspace.title === '改名工作区'), false);
+assert.ok(existsSync(join(TEMP_HOME, 'ws-new')), 'workspace directory is preserved');
+assert.deepEqual(validateAgainstSchema(host.workspaceDeleteTool.definition.output.schema, wsDeleted), [], 'workspace delete output matches its declared schema');
+await assert.rejects(
+  () => host.workspaceDeleteTool.definition.execute({ workspace: '不存在的ws' }, exec),
+  /workspace-not-found/,
+);
 
 // switch back off: tools hidden again that instance
 host.commands[0].handler({ agent, rawInput: 'off' });

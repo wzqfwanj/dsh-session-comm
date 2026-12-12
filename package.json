@@ -1,9 +1,9 @@
 {
   "name": "@local/session-comm",
-  "version": "1.4.0",
+  "version": "1.7.2",
   "private": true,
   "type": "module",
-  "description": "Every Session's composer gains a 会话通信 entry: read the Session's developed system link, create prompts, inject them into any chosen Session, inject this Session's context as a native DSH @session reference, and expose three Session tools (list / ensure / send) with task-family routing to the current Session through a switch.",
+  "description": "Every Session's composer gains a 会话通信 entry: read the Session's developed system link, create prompts, inject them into any chosen Session, inject this Session's context as a native DSH @session reference, and expose Session tools (list / ensure / send / delete / rename / fork) plus workspace_create/rename/delete-registration with task-family routing to the current Session through a switch.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

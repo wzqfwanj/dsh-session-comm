@@ -67,13 +67,33 @@ check("__ModuleLoader__.load" in src, "registers through the module loader")
 css = src[src.index("const CSS = ["): src.index("].join")]
 tokens = sorted(set(re.findall(r"var\((--[a-z0-9-]+)", css)))
 # shipped non-alias tokens verified in the installed client bundles
-SHIPPED_TOKENS = {"--dsw-elevation-panel"}
+SHIPPED_TOKENS = {
+    "--dsw-elevation-panel",
+    "--dsw-elevation-prominent",
+    "--dsw-menu-surface-fill",
+    "--dsw-menu-backdrop-filter",
+    "--dsw-mask-blur",
+    "--dsw-radius-lg",
+}
 non_alias = [token for token in tokens if not token.startswith("--dsw-alias-") and token not in SHIPPED_TOKENS]
 check(not non_alias, f"only theme tokens ({non_alias})")
 literal_colors = re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)", css)
 allowed = {"rgba(0,0,0,.45)", "rgba(0,0,0,.4)"}
 extra = [color for color in literal_colors if color not in allowed]
 check(not extra, f"no unexpected literal colors in CSS ({extra})")
+check(
+    "--dsw-menu-surface-fill" in css
+    and "--dsw-menu-backdrop-filter" in css
+    and "--dsw-elevation-prominent" in css
+    and "--dsw-radius-lg" in css
+    and "--dsw-elevation-stroke-color:var(--dsw-alias-border-l1)" in css,
+    "panel material matches the official MenuSurface recipe",
+)
+check("--dsw-alias-bg-mask-1" in css, "backdrop mask matches the host Modal mask token")
+check(
+    "conversation.chat.commandview" in src and "key: 'sessioncomm'" in src,
+    "the /sessioncomm command rows are hidden via commandview",
+)
 
 # --- locale dictionaries --------------------------------------------------
 def dict_keys(block_name):

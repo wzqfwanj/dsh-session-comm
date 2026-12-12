@@ -154,8 +154,8 @@ window.__ModuleLoader__.load({
       '.dsc-trigger{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;flex:none}',
       '.dsc-trigger:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.dsc-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
-      '.dsc-backdrop{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-bg-mask)}',
-      '.dsc-dialog{box-sizing:border-box;width:min(600px,100%);max-height:calc(100vh - 48px);overflow:auto;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:var(--dsw-elevation-panel);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5;padding:16px 18px 18px}',
+      '.dsc-backdrop{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-bg-mask-1);backdrop-filter:var(--dsw-mask-blur);-webkit-backdrop-filter:var(--dsw-mask-blur)}',
+      '.dsc-dialog{box-sizing:border-box;width:min(600px,100%);max-height:calc(100vh - 48px);overflow:auto;background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-overlay));border:0;border-radius:var(--dsw-radius-lg,10px);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,var(--dsw-elevation-panel));backdrop-filter:var(--dsw-menu-backdrop-filter,none);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5;padding:16px 18px 18px}',
       '.dsc-head{display:flex;align-items:flex-start;gap:10px}',
       '.dsc-head-main{flex:1;min-width:0}',
       '.dsc-title{margin:0;font-size:15px;font-weight:600}',
@@ -186,7 +186,7 @@ window.__ModuleLoader__.load({
       '.dsc-picker-value{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}',
       '.dsc-picker-placeholder{color:var(--dsw-alias-label-secondary)}',
       '.dsc-picker-caret{flex:none;display:inline-flex;color:var(--dsw-alias-label-secondary)}',
-      '.dsc-picker-pop{position:absolute;left:0;right:0;bottom:calc(100% + 4px);z-index:5;display:flex;flex-direction:column;gap:6px;padding:8px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;box-shadow:var(--dsw-elevation-panel)}',
+      '.dsc-picker-pop{position:absolute;left:0;right:0;bottom:calc(100% + 4px);z-index:5;display:flex;flex-direction:column;gap:6px;padding:8px;background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-overlay));border:0;border-radius:var(--dsw-radius-lg,10px);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,var(--dsw-elevation-panel));backdrop-filter:var(--dsw-menu-backdrop-filter,none);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,none)}',
       '.dsc-picker-list{display:flex;flex-direction:column;gap:2px;max-height:220px;overflow:auto}',
       '.dsc-picker-row{display:flex;align-items:center;gap:6px;width:100%;padding:6px 8px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.45;text-align:left;cursor:pointer;white-space:normal;overflow-wrap:anywhere}',
       '.dsc-picker-row:hover{background:var(--dsw-alias-bg-layer-2)}',
@@ -1625,6 +1625,13 @@ window.__ModuleLoader__.load({
 
       ctx.slots.inject('shell.overlay', () =>
         ctx.slots.register({ name: 'shell.overlay', id: 'session-comm', order: 900, locale: NS }, SessionCommPanel),
+      );
+
+      // `/sessioncomm` status reads and switch toggles ride the durable session log like every
+      // command, but their rows are UI plumbing rather than conversation. A keyed renderer for
+      // this command name renders nothing; the command records stay in the log for replay.
+      ctx.slots.inject('conversation.chat.commandview', () =>
+        ctx.slots.register({ name: 'conversation.chat.commandview', key: 'sessioncomm' }, () => null),
       );
     }
 
