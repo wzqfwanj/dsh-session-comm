@@ -1,9 +1,9 @@
 {
   "name": "@local/session-comm",
-  "version": "1.7.3",
+  "version": "1.7.4",
   "private": true,
   "type": "module",
-  "description": "Exposes session tools (list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete) to DSH sessions. No client UI and no automatic prompt/system-message injection.",
+  "description": "Exposes session tools (list / ensure / send / delete / rename / fork / reorder_session / workspace_create / workspace_rename / workspace_delete) to DSH sessions. No client UI and no automatic prompt/system-message injection.",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",

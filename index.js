@@ -27,6 +27,7 @@ const FORK_TOOL = 'session_comm_fork';
 const WORKSPACE_TOOL = 'session_comm_workspace_create';
 const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
+const REORDER_TOOL = 'session_comm_reorder_session';
 
 /** Shared routing convention embedded in every tool description. */
 const SELECTION_RULE =
@@ -809,6 +810,18 @@ function listToolDefinition(ctx) {
       if (typeof input.workspace === 'string' && input.workspace.trim().length > 0) {
         const workspace = findWorkspace(catalog.workspaces, input.workspace);
         rows = rows.filter((row) => row.workspaceId === String(workspace.id));
+        // A workspace-filtered listing follows the Workspace's durable manual order so
+        // session_comm_reorder_session is observable; rows missing from that order fall back
+        // to newest-first below.
+        const order = new Map((Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []).map((id, index) => [String(id), index]));
+        rows = rows.sort((left, right) => {
+          const leftIndex = order.get(left.sessionId);
+          const rightIndex = order.get(right.sessionId);
+          if (leftIndex !== undefined && rightIndex !== undefined) return leftIndex - rightIndex;
+          if (leftIndex !== undefined) return -1;
+          if (rightIndex !== undefined) return 1;
+          return right.updatedAt - left.updatedAt;
+        });
       }
       if (typeof input.cwd === 'string' && input.cwd.trim().length > 0) {
         const cwdKey = directoryKey(input.cwd);
@@ -2121,6 +2134,142 @@ function workspaceDeleteToolDefinition(ctx) {
   };
 }
 
+/** Format one session reorder result. */
+function formatReorderResult(value) {
+  return '已把会话 ' + value.sessionId + ' 移到工作区 ' + value.workspaceId + ' 的 ' + value.position + ' 位置。';
+}
+
+/**
+ * Reorder-tool definition: move one Session within its Workspace manual order.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function reorderToolDefinition(ctx) {
+  return {
+    name: REORDER_TOOL,
+    description:
+      '调整工作区内会话顺序。参数 { workspace, session, position: "top"|"bottom"|"before"|"after", relativeTo? }；走官方 workspaceController.insertSessionBefore（beforeSessionId 省略即追加到末尾）。workspace/session/relativeTo 必须同属一个工作区；before/after 必须给 relativeTo。返回 {workspaceId,sessionId,position}；session_comm_list(workspace=...) 会按该手动顺序返回。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['workspace', 'session', 'position'],
+      properties: {
+        workspace: { type: 'string', description: '工作区名称或 workspaceId。' },
+        session: { type: 'string', description: '要移动的会话：sessionId，或该工作区内唯一的标题。' },
+        position: {
+          type: 'string',
+          enum: ['top', 'bottom', 'before', 'after'],
+          description: 'top=移到最前；bottom=移到最后；before/after=相对 relativeTo 之前/之后。',
+        },
+        relativeTo: { type: 'string', description: 'before/after 的锚点会话（sessionId 或该工作区内唯一标题）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspaceId: { type: 'string' },
+          sessionId: { type: 'string' },
+          position: { type: 'string' },
+        },
+      },
+      render: (_args, value) => textBlock(formatReorderResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const position = typeof input.position === 'string' ? input.position.trim().toLowerCase() : '';
+      if (!['top', 'bottom', 'before', 'after'].includes(position)) {
+        throw toolError('invalid-position', 'position 必须是 top / bottom / before / after');
+      }
+      const needsRelative = position === 'before' || position === 'after';
+      const relativeArg = typeof input.relativeTo === 'string' ? input.relativeTo.trim() : '';
+      if (needsRelative && relativeArg.length === 0) {
+        throw toolError('relative-required', 'position=' + position + ' 时必须提供 relativeTo');
+      }
+      const registry = ctx.get('workspaceRegistry');
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : [];
+      const workspace = resolveWorkspace(workspaces, input.workspace);
+      const workspaceId = String(workspace.id || workspace.workspaceId || '');
+      const workspaceTitle = String(workspace.title || '');
+      const controller = ctx.get('workspaceController');
+      if (!controller || typeof controller.insertSessionBefore !== 'function') {
+        throw toolError('workspace-unavailable', 'Workspace Remote 不可用，无法调整会话顺序');
+      }
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const members = catalog.rows.filter((row) => row.workspaceId === workspaceId);
+      const order = (Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []).map((id) => String(id));
+      const resolveMember = (raw, role) => {
+        const wanted = String(raw || '').trim();
+        if (!wanted) throw toolError('session-required', role + ' 不能为空');
+        const byId = members.find((row) => row.sessionId === wanted);
+        if (byId !== undefined) return byId;
+        const exact = members.filter((row) => row.title.trim().toLowerCase() === wanted.toLowerCase());
+        if (exact.length === 1) return exact[0];
+        if (exact.length > 1) {
+          throw toolError('ambiguous-session', '工作区「' + workspaceTitle + '」内标题「' + wanted + '」匹配到多个，请改用 sessionId');
+        }
+        const elsewhere = catalog.rows.find((row) => row.sessionId === wanted || row.title.trim().toLowerCase() === wanted.toLowerCase());
+        if (elsewhere !== undefined) {
+          throw toolError('session-not-member', role + '「' + wanted + '」不属于工作区「' + workspaceTitle + '」');
+        }
+        throw toolError('session-not-found', '找不到' + role + '「' + wanted + '」');
+      };
+      const session = resolveMember(input.session, 'session');
+      const sessionId = session.sessionId;
+      if (!order.includes(sessionId)) {
+        throw toolError('session-not-member', '会话「' + session.title + '」不在工作区「' + workspaceTitle + '」的会话列表里');
+      }
+      let relative;
+      if (needsRelative) {
+        relative = resolveMember(relativeArg, 'relativeTo');
+        if (relative.sessionId === sessionId) throw toolError('invalid-arguments', 'relativeTo 不能是 session 本身');
+        if (!order.includes(relative.sessionId)) {
+          throw toolError('session-not-member', 'relativeTo「' + relative.title + '」不在工作区「' + workspaceTitle + '」的会话列表里');
+        }
+      }
+      const currentIndex = order.indexOf(sessionId);
+      let anchor;
+      let noop = false;
+      if (position === 'top') {
+        const first = order.find((id) => id !== sessionId);
+        if (currentIndex <= 0 || first === undefined) noop = true;
+        else anchor = first;
+      } else if (position === 'bottom') {
+        if (currentIndex === order.length - 1) noop = true;
+        else anchor = undefined;
+      } else {
+        const relativeIndex = order.indexOf(relative.sessionId);
+        if (position === 'before') {
+          if (currentIndex === relativeIndex - 1) noop = true;
+          else anchor = relative.sessionId;
+        } else if (relativeIndex === order.length - 1) {
+          if (currentIndex === order.length - 1) noop = true;
+          else anchor = undefined;
+        } else {
+          const next = order[relativeIndex + 1];
+          if (next === sessionId) noop = true;
+          else anchor = next;
+        }
+      }
+      if (!noop) {
+        try {
+          await controller.insertSessionBefore({
+            workspaceId,
+            sessionId,
+            ...(anchor === undefined ? {} : { beforeSessionId: anchor }),
+          });
+        } catch (error) {
+          const detail = error && error.message ? error.message : String(error);
+          if (/not-found/i.test(detail)) throw toolError('workspace-not-found', '工作区不存在：' + detail);
+          throw toolError('workspace-reorder-failed', '调整会话顺序失败：' + detail);
+        }
+      }
+      return { workspaceId, sessionId, position };
+    },
+  };
+}
+
 /** Register all tools in the current (global or agent-scoped) context. */
 function registerToolDefinitions(ctx) {
   return [
@@ -2133,6 +2282,7 @@ function registerToolDefinitions(ctx) {
     ctx.tools.register(workspaceToolDefinition(ctx)),
     ctx.tools.register(workspaceRenameToolDefinition(ctx)),
     ctx.tools.register(workspaceDeleteToolDefinition(ctx)),
+    ctx.tools.register(reorderToolDefinition(ctx)),
   ];
 }
 
@@ -2194,6 +2344,7 @@ export function apply(ctx) {
         workspaceToolDefinition(ctx),
         workspaceRenameToolDefinition(ctx),
         workspaceDeleteToolDefinition(ctx),
+        reorderToolDefinition(ctx),
       ]) {
         disposers.push(agentCtx.tools.register(tool));
       }
@@ -2243,6 +2394,7 @@ export function apply(ctx) {
       workspaceToolDefinition(ctx),
       workspaceRenameToolDefinition(ctx),
       workspaceDeleteToolDefinition(ctx),
+      reorderToolDefinition(ctx),
     ]) {
       disposers.push(ctx.tools.register(tool, { when: (context) => isEnabled(context.agent) }));
     }

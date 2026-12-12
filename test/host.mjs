@@ -24,6 +24,7 @@ const FORK_TOOL = 'session_comm_fork';
 const WORKSPACE_TOOL = 'session_comm_workspace_create';
 const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
+const REORDER_TOOL = 'session_comm_reorder_session';
 
 /** Minimal structural validation of the declared tool output schema. */
 function validateAgainstSchema(schema, value, path = 'value') {
@@ -97,6 +98,15 @@ function createHost(options = {}) {
       title: '通用',
       path: TEMP_HOME,
       sessionIds: [],
+      attachSession(id) {
+        if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+      },
+    },
+    {
+      id: 'w-order',
+      title: '排序测试',
+      path: TEMP_HOME,
+      sessionIds: ['o1', 'o2', 'o3'],
       attachSession(id) {
         if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
       },
@@ -209,6 +219,20 @@ function createHost(options = {}) {
         workspaces.splice(index, 1);
         return { deleted: true };
       },
+      insertSessionBefore: async ({ workspaceId, sessionId, beforeSessionId }) => {
+        const workspace = workspaces.find((candidate) => String(candidate.id) === String(workspaceId));
+        if (workspace === undefined) throw new Error('workspace/not-found');
+        if (!workspace.sessionIds.includes(sessionId)) throw new Error('workspace/move-invalid');
+        const next = workspace.sessionIds.filter((id) => id !== sessionId);
+        if (beforeSessionId === undefined) next.push(sessionId);
+        else {
+          const index = next.indexOf(beforeSessionId);
+          if (index < 0) throw new Error('workspace/move-invalid');
+          next.splice(index, 0, sessionId);
+        }
+        workspace.sessionIds = next;
+        return { workspace: { workspaceId: workspace.id, path: workspace.path, title: workspace.title, sessionIds: [...next] } };
+      },
     },
     sessionQuery: { listSessions: async () => [] },
     agents: {
@@ -258,6 +282,7 @@ function createHost(options = {}) {
   const workspaceTool = tools.find((entry) => entry.definition.name === WORKSPACE_TOOL);
   const workspaceRenameTool = tools.find((entry) => entry.definition.name === WORKSPACE_RENAME_TOOL);
   const workspaceDeleteTool = tools.find((entry) => entry.definition.name === WORKSPACE_DELETE_TOOL);
+  const reorderTool = tools.find((entry) => entry.definition.name === REORDER_TOOL);
   return {
     ctx,
     tools,
@@ -273,6 +298,7 @@ function createHost(options = {}) {
     workspaceTool,
     workspaceRenameTool,
     workspaceDeleteTool,
+    reorderTool,
     listeners,
     emit,
     liveAgents,
@@ -290,7 +316,7 @@ assert.ok(inject.includes('tools') && inject.includes('commands'), 'host injects
 const host = createHost();
 assert.deepEqual(
   host.tools.map((entry) => entry.definition.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
   'all Session tools registered',
 );
 assert.equal(typeof host.listTool.options.when, 'function', 'tools are step-gated');
@@ -339,21 +365,21 @@ host.commands[0].handler({ agent: subAgent, rawInput: 'off' });
 const startupHost = createHost({ agentIds: ['s1'] });
 assert.deepEqual(
   startupHost.scopedRegistered.map((entry) => entry.sessionId + ':' + entry.name).sort(),
-  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
+  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_reorder_session', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
   'plugin load installs scoped tools for a default-on live agent',
 );
 
 // Toggling off/on a live agent refreshes its scoped tools immediately.
 const scopedHost = createHost({ agentIds: ['s2'] });
 const liveS2 = scopedHost.liveAgents.find((value) => String(value.id) === 's2');
-assert.equal(scopedHost.scopedRegistered.length, 9, 'default-on live agent gets scoped tools at load');
+assert.equal(scopedHost.scopedRegistered.length, 10, 'default-on live agent gets scoped tools at load');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
-assert.equal(scopedHost.scopedDisposed.length, 9, 'turning the switch off removes the scoped tools');
+assert.equal(scopedHost.scopedDisposed.length, 10, 'turning the switch off removes the scoped tools');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'on' });
-assert.equal(scopedHost.scopedRegistered.length, 18, 'turning the switch on re-registers the scoped tools');
+assert.equal(scopedHost.scopedRegistered.length, 20, 'turning the switch on re-registers the scoped tools');
 assert.deepEqual(
-  scopedHost.scopedRegistered.slice(-9).map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
+  scopedHost.scopedRegistered.slice(-10).map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
 );
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
 
@@ -364,11 +390,11 @@ lateHost.liveAgents.push(lateAgent);
 lateHost.emit('agent/created', { agent: lateAgent });
 assert.deepEqual(
   lateHost.scopedRegistered.filter((entry) => entry.sessionId === 's3').map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
   'agent/created installs scoped tools for a default-on Session',
 );
 lateHost.emit('agent/disposed', { agent: lateAgent });
-assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 9, 'agent disposal removes scoped tools');
+assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 10, 'agent disposal removes scoped tools');
 
 const exec = { agent, signal: new AbortController().signal };
 
@@ -932,6 +958,57 @@ await assert.rejects(
   () => host.workspaceDeleteTool.definition.execute({ workspace: '不存在的ws' }, exec),
   /workspace-not-found/,
 );
+
+// --- reorder tool: workspace manual order ---------------------------------
+catalogItems.push(
+  { sessionId: 'o1', cwd: TEMP_HOME, updatedAt: 1, running: false, projections: { values: { title: '排序一' } } },
+  { sessionId: 'o2', cwd: TEMP_HOME, updatedAt: 2, running: false, projections: { values: { title: '排序二' } } },
+  { sessionId: 'o3', cwd: TEMP_HOME, updatedAt: 3, running: false, projections: { values: { title: '排序三' } } },
+);
+writeTestSessionStorage('o1');
+writeTestSessionStorage('o2');
+writeTestSessionStorage('o3');
+const orderWorkspace = host.workspaces.find((workspace) => workspace.id === 'w-order');
+const otherWorkspaceBefore = [...host.workspaces.find((workspace) => workspace.id === 'w1').sessionIds];
+
+const initialOrder = await host.listTool.definition.execute({ workspace: '排序测试' }, exec);
+assert.deepEqual(initialOrder.sessions.map((row) => row.sessionId), ['o1', 'o2', 'o3'], 'workspace-filtered list follows manual order');
+
+const movedTop = await host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o3', position: 'top' }, exec);
+assert.deepEqual(movedTop, { workspaceId: 'w-order', sessionId: 'o3', position: 'top' });
+assert.deepEqual(orderWorkspace.sessionIds, ['o3', 'o1', 'o2']);
+assert.equal((await host.listTool.definition.execute({ workspace: '排序测试' }, exec)).sessions[0].sessionId, 'o3');
+
+await host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o1', position: 'bottom' }, exec);
+assert.deepEqual(orderWorkspace.sessionIds, ['o3', 'o2', 'o1'], 'bottom appends');
+assert.equal((await host.listTool.definition.execute({ workspace: '排序测试' }, exec)).sessions.at(-1).sessionId, 'o1');
+
+await host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o1', position: 'before', relativeTo: 'o2' }, exec);
+assert.deepEqual(orderWorkspace.sessionIds, ['o3', 'o1', 'o2'], 'before anchors');
+await host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o3', position: 'after', relativeTo: 'o2' }, exec);
+assert.deepEqual(orderWorkspace.sessionIds, ['o1', 'o2', 'o3'], 'after the last anchor appends');
+assert.deepEqual(host.workspaces.find((workspace) => workspace.id === 'w1').sessionIds, otherWorkspaceBefore, 'other Workspaces are untouched');
+
+await assert.rejects(
+  () => host.reorderTool.definition.execute({ workspace: '排序测试', session: 's1', position: 'top' }, exec),
+  /session-not-member/,
+  'a Session from another Workspace is rejected',
+);
+await assert.rejects(
+  () => host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o1', position: 'before' }, exec),
+  /relative-required/,
+  'before/after requires relativeTo',
+);
+await assert.rejects(
+  () => host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o1', position: 'before', relativeTo: 's1' }, exec),
+  /session-not-member/,
+  'relativeTo from another Workspace is rejected',
+);
+await assert.rejects(
+  () => host.reorderTool.definition.execute({ workspace: '排序测试', session: 'o1', position: 'middle' }, exec),
+  /invalid-position/,
+);
+assert.deepEqual(validateAgainstSchema(host.reorderTool.definition.output.schema, movedTop), [], 'reorder output matches its declared schema');
 
 // switch back off: tools hidden again that instance
 host.commands[0].handler({ agent, rawInput: 'off' });
