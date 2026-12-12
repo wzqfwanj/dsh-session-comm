@@ -28,6 +28,7 @@ const WORKSPACE_TOOL = 'session_comm_workspace_create';
 const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 const REORDER_TOOL = 'session_comm_reorder_session';
+const DETACH_TOOL = 'session_comm_detach_session';
 
 /** Shared routing convention embedded in every tool description. */
 const SELECTION_RULE =
@@ -41,10 +42,6 @@ const STATE_FILE = join(STATE_DIR, 'tools-enabled.json');
 const STATE_VERSION = 2;
 /** Deleted Session ids that must never be reused by ensure/list/send again. */
 const TOMBSTONE_FILE = join(STATE_DIR, 'tombstones.json');
-/** DSH's durable workspace index (membership/order); best-effort synced on permanent delete. */
-const WORKSPACE_INDEX_FILE = process.env.DSH_HOME
-  ? join(process.env.DSH_HOME, 'storages', 'workspace.json')
-  : join(homedir(), '.dsh', 'storages', 'workspace.json');
 /** Derived Session projection cache; deleted with its Session on permanent delete. */
 const PROJ_CACHE_DIR = process.env.DSH_HOME
   ? join(process.env.DSH_HOME, 'storages', 'session_projcache', 'sessions')
@@ -1499,7 +1496,9 @@ function deleteToolDefinition(ctx) {
               await deleteSessionStorage(ctx, row.sessionId);
               addTombstone(row.sessionId);
               removeProjectionCache(row.sessionId);
-              removeSessionFromWorkspaceIndex(row.sessionId);
+              // Official entity detach: a permanently deleted Session must leave every
+              // Workspace account, otherwise the workspace keeps a ghost member count.
+              await detachSessionFromWorkspaces(ctx, row.sessionId);
               tombstoned = true;
             }
           } catch (cleanupError) {
@@ -1942,41 +1941,36 @@ function removeProjectionCache(sessionId) {
   }
 }
 
-/** Best-effort removal of one deleted Session id from DSH's durable workspace index. */
-function removeSessionFromWorkspaceIndex(sessionId) {
-  let index;
-  try {
-    index = JSON.parse(readFileSync(WORKSPACE_INDEX_FILE, 'utf8'));
-  } catch (error) {
-    return;
-  }
-  let changed = false;
-  const global = index && index.global;
-  if (global && typeof global === 'object') {
-    for (const key of ['archivedSessionIds', 'pinnedSessionIds']) {
-      if (Array.isArray(global[key]) && global[key].includes(sessionId)) {
-        global[key] = global[key].filter((id) => id !== sessionId);
-        changed = true;
-      }
+/**
+ * Detach one Session from every Workspace that still accounts it, using the official
+ * Workspace entity capability (`WorkspaceEntity.detachSession`; the Remote surface has no
+ * detach method). Reads the raw durable record when the filtered `sessionIds` getter hides
+ * stale ids whose storage is already gone.
+ * @returns the detached Workspace ids.
+ */
+async function detachSessionFromWorkspaces(ctx, sessionId) {
+  const registry = ctx.get('workspaceRegistry');
+  if (!registry || typeof registry.list !== 'function' || typeof registry.get !== 'function') return [];
+  const detached = [];
+  for (const listed of registry.list()) {
+    const workspaceId = String(listed.id || listed.workspaceId || '');
+    if (!workspaceId) continue;
+    const entity = registry.get(workspaceId) || listed;
+    if (!entity || typeof entity.detachSession !== 'function') continue;
+    const rawIds = Array.isArray(entity.record && entity.record.sessionIds)
+      ? entity.record.sessionIds
+      : Array.isArray(entity.sessionIds)
+        ? entity.sessionIds
+        : [];
+    if (!rawIds.map((id) => String(id)).includes(String(sessionId))) continue;
+    try {
+      await entity.detachSession(sessionId);
+      detached.push(workspaceId);
+    } catch (error) {
+      // keep the remaining Workspaces reconcilable; tombstone/list filtering still hides it
     }
   }
-  const workspaces = index && index.tables && index.tables.workspaces;
-  if (workspaces && typeof workspaces === 'object') {
-    for (const workspace of Object.values(workspaces)) {
-      if (workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) {
-        workspace.sessionIds = workspace.sessionIds.filter((id) => id !== sessionId);
-        changed = true;
-      }
-    }
-  }
-  if (!changed) return;
-  try {
-    const temporary = WORKSPACE_INDEX_FILE + '.session-comm.tmp';
-    writeFileSync(temporary, JSON.stringify(index), 'utf8');
-    renameSync(temporary, WORKSPACE_INDEX_FILE);
-  } catch (error) {
-    // DSH may rewrite its index later; the tombstone still protects the plugin surface.
-  }
+  return detached;
 }
 function resolveWorkspace(workspaces, raw) {
   const wanted = String(raw || '').trim();
@@ -2270,6 +2264,94 @@ function reorderToolDefinition(ctx) {
   };
 }
 
+/** Format one detach result. */
+function formatDetachResult(value) {
+  return value.detached
+    ? '已把会话 ' + value.sessionId + ' 从工作区 ' + value.workspaceId + ' 的成员中移除（会话本身保留）。'
+    : '会话 ' + value.sessionId + ' 已不在工作区 ' + value.workspaceId + ' 的成员中（无需变更）。';
+}
+
+/**
+ * Detach-tool definition: remove one Session from a Workspace account without deleting it.
+ * Uses the host Workspace entity capability (`detachSession`); the Remote surface has no
+ * equivalent method, so this is the official entity-level path for cleaning ghost members.
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function detachToolDefinition(ctx) {
+  return {
+    name: DETACH_TOOL,
+    description:
+      '仅把一个会话从工作区成员中移除（不删会话、不删目录），用于清理历史残影/错误归属。{workspace,session}；session 可传 sessionId 或该工作区内的唯一标题；走 Host Workspace 实体的官方 detachSession（Remote 无 detach 方法，这是等价的实体级能力）。返回 {workspaceId,sessionId,detached}；已不在成员中时 detached:false。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['workspace', 'session'],
+      properties: {
+        workspace: { type: 'string', description: '工作区名称或 workspaceId。' },
+        session: { type: 'string', description: '要移除成员的会话：sessionId，或该工作区内唯一标题（支持已无存储的残影 id）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspaceId: { type: 'string' },
+          sessionId: { type: 'string' },
+          detached: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => textBlock(formatDetachResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const raw = typeof input.session === 'string' ? input.session.trim() : '';
+      if (!raw) throw toolError('session-required', 'session 不能为空');
+      const registry = ctx.get('workspaceRegistry');
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : [];
+      const workspace = resolveWorkspace(workspaces, input.workspace);
+      const workspaceId = String(workspace.id || workspace.workspaceId || '');
+      const workspaceTitle = String(workspace.title || '');
+      const entity = registry && typeof registry.get === 'function' ? registry.get(workspaceId) || workspace : workspace;
+      if (!entity || typeof entity.detachSession !== 'function') {
+        throw toolError('detach-unavailable', '当前 DSH 版本没有 Workspace 实体 detachSession 能力，无法仅移除成员');
+      }
+      const rawIds = (Array.isArray(entity.record && entity.record.sessionIds)
+        ? entity.record.sessionIds
+        : Array.isArray(entity.sessionIds)
+          ? entity.sessionIds
+          : []
+      ).map((id) => String(id));
+      // Ghost members may still be present in the raw record even when storage/projection is
+      // gone and the filtered sessionIds getter no longer lists them.
+      if (rawIds.includes(raw)) {
+        await entity.detachSession(raw);
+        return { workspaceId, sessionId: raw, detached: true };
+      }
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const members = catalog.rows.filter((row) => row.workspaceId === workspaceId);
+      const byId = members.find((row) => row.sessionId === raw);
+      const byTitle = members.filter((row) => row.title.trim().toLowerCase() === raw.toLowerCase());
+      const member = byId || (byTitle.length === 1 ? byTitle[0] : undefined);
+      if (member !== undefined) {
+        if (!rawIds.includes(member.sessionId)) return { workspaceId, sessionId: member.sessionId, detached: false };
+        await entity.detachSession(member.sessionId);
+        return { workspaceId, sessionId: member.sessionId, detached: true };
+      }
+      if (byTitle.length > 1) {
+        throw toolError('ambiguous-session', '工作区「' + workspaceTitle + '」内标题「' + raw + '」匹配到多个，请改用 sessionId');
+      }
+      const elsewhere = catalog.rows.find((row) => row.sessionId === raw || row.title.trim().toLowerCase() === raw.toLowerCase());
+      if (elsewhere !== undefined) {
+        throw toolError('session-not-member', '会话「' + raw + '」不属于工作区「' + workspaceTitle + '」');
+      }
+      if (loadTombstones().has(raw)) return { workspaceId, sessionId: raw, detached: false };
+      throw toolError('session-not-found', '工作区「' + workspaceTitle + '」内找不到会话「' + raw + '」');
+    },
+  };
+}
+
 /** Register all tools in the current (global or agent-scoped) context. */
 function registerToolDefinitions(ctx) {
   return [
@@ -2283,6 +2365,7 @@ function registerToolDefinitions(ctx) {
     ctx.tools.register(workspaceRenameToolDefinition(ctx)),
     ctx.tools.register(workspaceDeleteToolDefinition(ctx)),
     ctx.tools.register(reorderToolDefinition(ctx)),
+    ctx.tools.register(detachToolDefinition(ctx)),
   ];
 }
 
@@ -2291,11 +2374,11 @@ function registerToolDefinitions(ctx) {
  * @param ctx - Host context.
  */
 export function apply(ctx) {
-  // Reconcile durable tombstones with derived surfaces on every (re)load: the Host may
-  // rewrite its workspace index from memory after a deletion, so redo this best-effort sync.
+  // Reconcile durable tombstones with derived surfaces on every (re)load: detach them from
+  // every Workspace still accounting them (covers historical ghosts), and drop their cache.
   for (const id of loadTombstones()) {
     removeProjectionCache(id);
-    removeSessionFromWorkspaceIndex(id);
+    void detachSessionFromWorkspaces(ctx, id).catch(() => undefined);
   }
   /** Explicit on/off overrides; without an override root Sessions default on, subagents default off. */
   const toolState = loadToolState();
@@ -2345,6 +2428,7 @@ export function apply(ctx) {
         workspaceRenameToolDefinition(ctx),
         workspaceDeleteToolDefinition(ctx),
         reorderToolDefinition(ctx),
+        detachToolDefinition(ctx),
       ]) {
         disposers.push(agentCtx.tools.register(tool));
       }
@@ -2395,6 +2479,7 @@ export function apply(ctx) {
       workspaceRenameToolDefinition(ctx),
       workspaceDeleteToolDefinition(ctx),
       reorderToolDefinition(ctx),
+      detachToolDefinition(ctx),
     ]) {
       disposers.push(ctx.tools.register(tool, { when: (context) => isEnabled(context.agent) }));
     }

@@ -25,6 +25,7 @@ const WORKSPACE_TOOL = 'session_comm_workspace_create';
 const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 const REORDER_TOOL = 'session_comm_reorder_session';
+const DETACH_TOOL = 'session_comm_detach_session';
 
 /** Minimal structural validation of the declared tool output schema. */
 function validateAgainstSchema(schema, value, path = 'value') {
@@ -92,6 +93,9 @@ function createHost(options = {}) {
       attachSession(id) {
         if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
       },
+      detachSession(id) {
+        this.sessionIds = this.sessionIds.filter((candidate) => candidate !== id);
+      },
     },
     {
       id: 'w-generic',
@@ -101,6 +105,9 @@ function createHost(options = {}) {
       attachSession(id) {
         if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
       },
+      detachSession(id) {
+        this.sessionIds = this.sessionIds.filter((candidate) => candidate !== id);
+      },
     },
     {
       id: 'w-order',
@@ -109,6 +116,9 @@ function createHost(options = {}) {
       sessionIds: ['o1', 'o2', 'o3'],
       attachSession(id) {
         if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+      },
+      detachSession(id) {
+        this.sessionIds = this.sessionIds.filter((candidate) => candidate !== id);
       },
     },
   ];
@@ -283,6 +293,7 @@ function createHost(options = {}) {
   const workspaceRenameTool = tools.find((entry) => entry.definition.name === WORKSPACE_RENAME_TOOL);
   const workspaceDeleteTool = tools.find((entry) => entry.definition.name === WORKSPACE_DELETE_TOOL);
   const reorderTool = tools.find((entry) => entry.definition.name === REORDER_TOOL);
+  const detachTool = tools.find((entry) => entry.definition.name === DETACH_TOOL);
   return {
     ctx,
     tools,
@@ -299,6 +310,7 @@ function createHost(options = {}) {
     workspaceRenameTool,
     workspaceDeleteTool,
     reorderTool,
+    detachTool,
     listeners,
     emit,
     liveAgents,
@@ -316,7 +328,7 @@ assert.ok(inject.includes('tools') && inject.includes('commands'), 'host injects
 const host = createHost();
 assert.deepEqual(
   host.tools.map((entry) => entry.definition.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
   'all Session tools registered',
 );
 assert.equal(typeof host.listTool.options.when, 'function', 'tools are step-gated');
@@ -365,21 +377,21 @@ host.commands[0].handler({ agent: subAgent, rawInput: 'off' });
 const startupHost = createHost({ agentIds: ['s1'] });
 assert.deepEqual(
   startupHost.scopedRegistered.map((entry) => entry.sessionId + ':' + entry.name).sort(),
-  ['s1:session_comm_delete', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_reorder_session', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
+  ['s1:session_comm_delete', 's1:session_comm_detach_session', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_reorder_session', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
   'plugin load installs scoped tools for a default-on live agent',
 );
 
 // Toggling off/on a live agent refreshes its scoped tools immediately.
 const scopedHost = createHost({ agentIds: ['s2'] });
 const liveS2 = scopedHost.liveAgents.find((value) => String(value.id) === 's2');
-assert.equal(scopedHost.scopedRegistered.length, 10, 'default-on live agent gets scoped tools at load');
+assert.equal(scopedHost.scopedRegistered.length, 11, 'default-on live agent gets scoped tools at load');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
-assert.equal(scopedHost.scopedDisposed.length, 10, 'turning the switch off removes the scoped tools');
+assert.equal(scopedHost.scopedDisposed.length, 11, 'turning the switch off removes the scoped tools');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'on' });
-assert.equal(scopedHost.scopedRegistered.length, 20, 'turning the switch on re-registers the scoped tools');
+assert.equal(scopedHost.scopedRegistered.length, 22, 'turning the switch on re-registers the scoped tools');
 assert.deepEqual(
-  scopedHost.scopedRegistered.slice(-10).map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
+  scopedHost.scopedRegistered.slice(-11).map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
 );
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
 
@@ -390,11 +402,11 @@ lateHost.liveAgents.push(lateAgent);
 lateHost.emit('agent/created', { agent: lateAgent });
 assert.deepEqual(
   lateHost.scopedRegistered.filter((entry) => entry.sessionId === 's3').map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
   'agent/created installs scoped tools for a default-on Session',
 );
 lateHost.emit('agent/disposed', { agent: lateAgent });
-assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 10, 'agent disposal removes scoped tools');
+assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 11, 'agent disposal removes scoped tools');
 
 const exec = { agent, signal: new AbortController().signal };
 
@@ -826,22 +838,24 @@ catalogItems.push({ sessionId: 'del2', cwd: TEMP_HOME, updatedAt: 85, running: f
 writeTestSessionStorage('del2');
 mkdirSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions'), { recursive: true });
 writeFileSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions', 'del2.json'), '{}', 'utf8');
-writeFileSync(
-  join(TEMP_HOME, 'storages', 'workspace.json'),
-  JSON.stringify({
-    unit: { name: 'workspace', version: 2 },
-    global: { initialized: true, workspaceIds: [], archivedSessionIds: ['del2'], pinnedSessionIds: [] },
-    tables: { workspaces: { w1: { path: TEMP_HOME, title: '通用', sessionIds: ['del2'] } } },
-  }),
-  'utf8',
-);
+host.workspaces.push({
+  id: 'w-del',
+  title: '删除测试',
+  path: TEMP_HOME,
+  sessionIds: ['del2'],
+  attachSession(id) {
+    if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+  },
+  detachSession(id) {
+    this.sessionIds = this.sessionIds.filter((candidate) => candidate !== id);
+  },
+});
 const deletedResidue = await host.deleteTool.definition.execute({ session: 'del2', mode: 'delete', confirm: true }, exec);
 assert.equal(deletedResidue.results[0].ok, true);
 const tombstones = JSON.parse(readFileSync(join(TEMP_HOME, 'session-comm', 'tombstones.json'), 'utf8'));
 assert.ok(tombstones.ids.includes('del2'), 'deleted Session id is tombstoned');
 assert.equal(existsSync(join(TEMP_HOME, 'storages', 'session_projcache', 'sessions', 'del2.json')), false, 'projcache is removed');
-const syncedWorkspace = JSON.parse(readFileSync(join(TEMP_HOME, 'storages', 'workspace.json'), 'utf8'));
-assert.equal(JSON.stringify(syncedWorkspace).includes('del2'), false, 'workspace index no longer references the id');
+assert.equal(host.workspaces.find((workspace) => workspace.id === 'w-del').sessionIds.includes('del2'), false, 'delete detaches the id from its Workspace');
 const deletedList = await host.listTool.definition.execute({ title: '删除重建' }, exec);
 assert.equal(deletedList.total, 0, 'tombstoned Sessions are hidden from list');
 const recreatedAfterDelete = await host.ensureTool.definition.execute({ cwd: TEMP_HOME, title: '删除重建' }, exec);
@@ -1009,6 +1023,31 @@ await assert.rejects(
   /invalid-position/,
 );
 assert.deepEqual(validateAgainstSchema(host.reorderTool.definition.output.schema, movedTop), [], 'reorder output matches its declared schema');
+
+// --- detach tool / delete membership cleanup ------------------------------
+host.workspaces.find((workspace) => workspace.id === 'w-order').sessionIds.push('ghostmember');
+const detachedGhost = await host.detachTool.definition.execute({ workspace: '排序测试', session: 'ghostmember' }, exec);
+assert.deepEqual(detachedGhost, { workspaceId: 'w-order', sessionId: 'ghostmember', detached: true });
+assert.equal(host.workspaces.find((workspace) => workspace.id === 'w-order').sessionIds.includes('ghostmember'), false, 'ghost member is detached');
+assert.deepEqual(validateAgainstSchema(host.detachTool.definition.output.schema, detachedGhost), [], 'detach output matches its declared schema');
+await assert.rejects(
+  () => host.detachTool.definition.execute({ workspace: '排序测试', session: 's1' }, exec),
+  /session-not-member/,
+  'detach refuses a Session from another Workspace',
+);
+await assert.rejects(
+  () => host.detachTool.definition.execute({ workspace: '排序测试', session: 'missing-ghost' }, exec),
+  /session-not-found/,
+);
+
+catalogItems.push({ sessionId: 'mem1', cwd: TEMP_HOME, updatedAt: 86, running: false, projections: { values: { title: '成员删除' } } });
+writeTestSessionStorage('mem1');
+host.workspaces.find((workspace) => workspace.id === 'w-order').sessionIds.push('mem1');
+const deletedMember = await host.deleteTool.definition.execute({ session: 'mem1', mode: 'delete', confirm: true }, exec);
+assert.equal(deletedMember.results[0].ok, true);
+assert.equal(host.workspaces.find((workspace) => workspace.id === 'w-order').sessionIds.includes('mem1'), false, 'delete detaches the member from its Workspace');
+const detachedDeleted = await host.detachTool.definition.execute({ workspace: '排序测试', session: 'mem1' }, exec);
+assert.equal(detachedDeleted.detached, false, 'deleting then detaching is idempotent');
 
 // switch back off: tools hidden again that instance
 host.commands[0].handler({ agent, rawInput: 'off' });

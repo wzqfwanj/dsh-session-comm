@@ -15,7 +15,7 @@ plugin_manager install_bundle <本目录或仓库>
 - 工具默认对 **root 会话开启**、对 subagent 会话关闭；可用 `/sessioncomm off` 关闭、`/sessioncomm on` 重新开启，`/sessioncomm status` 查看状态（按 sessionId 持久化到 `$DSH_HOME/session-comm/tools-enabled.json`）。
 - v1.7.3 起不再有 Client 半（输入框按钮/面板/提示词注入等已移除），安装后无需刷新页面，也没有额外 UI hook。
 
-## 工具（10 个）
+## 工具（11 个）
 
 | 工具 | 一句话说明 |
 |---|---|
@@ -29,6 +29,7 @@ plugin_manager install_bundle <本目录或仓库>
 | `session_comm_workspace_rename` | 重命名已注册工作区，只改名称。 |
 | `session_comm_workspace_delete` | 删除工作区注册（只删注册，不删目录/会话）；有会话需 confirm，运行中拒绝。 |
 | `session_comm_reorder_session` | 调整工作区内会话顺序（top/bottom/before/after，走官方 `insertSessionBefore`）；`list(workspace=…)` 按该手动顺序返回。 |
+| `session_comm_detach_session` | 仅把会话从工作区成员中移除（不删会话/目录），走 Host Workspace 实体的 `detachSession`；用于清理残影。 |
 
 ## 配置项
 

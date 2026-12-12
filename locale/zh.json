@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "会话通信",
-    "description": "把会话工具暴露给会话（list / ensure / send / delete / rename / fork / reorder_session / workspace_create / workspace_rename / workspace_delete）；默认对 root 会话开启，无输入框 UI、不主动注入任何提示词或系统消息。"
+    "description": "把会话工具暴露给会话（list / ensure / send / delete / rename / fork / reorder_session / detach_session / workspace_create / workspace_rename / workspace_delete）；默认对 root 会话开启，无输入框 UI、不主动注入任何提示词或系统消息。"
   }
 }

@@ -27,7 +27,7 @@ def read(path: str) -> str:
 
 manifest = json.loads(read("package.json"))
 check(manifest.get("name") == "@local/session-comm", "package name is @local/session-comm")
-check(manifest.get("version") == "1.7.4", "version is 1.7.4")
+check(manifest.get("version") == "1.7.5", "version is 1.7.5")
 check(manifest.get("type") == "module", "package is an ES module")
 check(manifest.get("license") == "MIT", "license is MIT")
 check(bool(manifest.get("repository", {}).get("url")), "repository field is present")
@@ -60,6 +60,7 @@ for tool in [
     "session_comm_workspace_rename",
     "session_comm_workspace_delete",
     "session_comm_reorder_session",
+    "session_comm_detach_session",
 ]:
     check(f"'{tool}'" in src or f'"{tool}"' in src, f"tool {tool} is defined")
 check("systemPrompt" not in src, "host does not touch systemPrompt")
