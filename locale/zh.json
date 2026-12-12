@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "会话通信",
-    "description": "每个会话的输入框旁都有入口：自动获取当前会话系统链接、创建提示词注入指定会话、以 DSH 原生 @会话引用注入当前会话上下文；会话工具默认开启（list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete），支持任务族路由、批量改名/分支、工作区注册/改名/删除注册，并带存储缺失检测、tombstone 清理与孤儿/测试会话归档。"
+    "description": "把会话工具暴露给会话（list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete）；默认对 root 会话开启，无输入框 UI、不主动注入任何提示词或系统消息。"
   }
 }

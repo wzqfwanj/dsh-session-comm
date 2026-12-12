@@ -1,32 +1,24 @@
 {
   "name": "@local/session-comm",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "private": true,
   "type": "module",
-  "description": "Every Session's composer gains a 会话通信 entry: read the Session's developed system link, create prompts, inject them into any chosen Session, inject this Session's context as a native DSH @session reference, and expose Session tools (list / ensure / send / delete / rename / fork) plus workspace_create/rename/delete-registration with task-family routing to the current Session through a switch.",
+  "description": "Exposes session tools (list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete) to DSH sessions. No client UI and no automatic prompt/system-message injection.",
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
-    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "session-comm.config.example.json"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-api-remotes",
-        "@deepseek-ai/dsh-client-ui-conversation"
-      ]
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     }
   },
   "license": "MIT",

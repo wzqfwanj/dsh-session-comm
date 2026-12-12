@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Comm",
-    "description": "Every Session's composer gains an entry: detect the Session's system link, compose a prompt and inject it into a chosen Session, inject this Session's context as a native DSH @session reference, and use the Session tools (list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete) that are on by default, with task-family routing, batch rename/fork, workspace register/rename/delete-registration, storage-missing detection, tombstones, and orphan/test-session archive cleanup."
+    "description": "Exposes session tools (list / ensure / send / delete / rename / fork / workspace_create / workspace_rename / workspace_delete) to Sessions. On by default for root Sessions; no composer UI and no automatic prompt or system-message injection."
   }
 }
