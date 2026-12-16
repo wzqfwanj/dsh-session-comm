@@ -1,9 +1,5 @@
 {
   "families": {
-    "环境探测": { "workspace": "通用", "title": "环境探测" },
-    "文件操作": { "workspace": "通用", "title": "文件操作" },
-    "应用控制": { "workspace": "通用", "title": "关闭应用" },
-    "云资源": { "workspace": "通用", "title": "云资源" },
-    "桌面操作": { "workspace": "通用", "title": "桌面操作" }
+    "云资源": { "workspace": "阿里云资源管理", "title": "开发" }
   }
 }

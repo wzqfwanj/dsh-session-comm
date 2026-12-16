@@ -745,12 +745,11 @@ host.promptCalls.length = 0;
 await host.sendTool.definition.execute({ session: 's2', message: '无配置兼容' }, exec);
 assert.equal(host.promptCalls.at(-1).request.sessionId, 's2', 'legacy send works without a config file');
 
-// The shipped example carries the recommended default naming.
+// The shipped example carries only project-level family mappings.
 const example = JSON.parse(readFileSync(new URL('../session-comm.config.example.json', import.meta.url), 'utf8'));
-for (const name of ['环境探测', '文件操作', '应用控制', '云资源']) {
-  assert.ok(example.families[name], 'example config maps ' + name);
-}
-assert.equal(example.families['应用控制'].title, '关闭应用', 'recommended app-control session is 关闭应用');
+assert.deepEqual(Object.keys(example.families), ['云资源'], 'example config keeps project families only');
+assert.equal(example.families['云资源'].workspace, '阿里云资源管理', 'example maps 云资源 to 阿里云资源管理');
+assert.equal(example.families['云资源'].title, '开发', 'example maps 云资源 to the 开发 session');
 
 // --- delete tool: archive / permanent delete with safety guards -------------
 const makeSessionDir = (id) => {

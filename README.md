@@ -36,7 +36,7 @@ plugin_manager install_bundle <本目录或仓库>
 
 | 项 | 说明 |
 |---|---|
-| `$DSH_HOME/session-comm.config.json` | 任务族映射（`families`：`{ "环境探测": { "workspace": "通用", "title": "环境探测" } }`），按 mtime 热加载；示例见 `session-comm.config.example.json`。 |
+| `$DSH_HOME/session-comm.config.json` | 任务族映射（`families`）：只把**项目类任务族**路由到对应工作区的常驻「开发 / 咨询」会话，按 mtime 热加载；示例见 `session-comm.config.example.json`。当前仅保留 `云资源 → 阿里云资源管理 / 开发`。通用性/执行类任务不设 family：按「通用最多 1 个临时会话、做完即删」用 `ensure` / `send` 显式定位临时会话并在完成后 `delete`。 |
 | `$DSH_HOME/session-comm/tools-enabled.json` | 显式开/关覆盖（`enabledSessionIds` / `disabledSessionIds`）；无覆盖时 root 默认开启、subagent 默认关闭。 |
 | `$DSH_HOME/session-comm/tombstones.json` | 永久删除会话的 tombstone，禁止 ensure/list/send 再次命中空壳。 |
 | `$DSH_HOME/session-comm/cleanup.log` | archive/delete 审计日志（调用方、目标、mode、结果）。 |
@@ -46,6 +46,7 @@ plugin_manager install_bundle <本目录或仓库>
 
 - 会话身份 =（工作区名, 标题），cwd 只是落点；不跨工作区越权注入。
 - `ensure/send/list` 会检查 `$DSH_HOME/sessions/*/<id>/session.v4.jsonl.zstd`：存储缺失的会话标记 `storage=missing`/`injectable:false`，不会复用空壳。
+- 任务族只用于项目工作区（「开发 / 咨询」）的常驻会话；通用工作区不设常驻执行会话（同时最多 1 个临时会话、做完即删）。旧的执行类 family（环境探测、文件操作、应用控制、桌面操作）已移除，避免 `taskFamily` 自动重建执行会话。
 - 归档、subagent、迁移中会话默认拒绝注入；`delete` 默认只归档，永久删除必须显式 `confirm:true` 且写审计/tombstone。
 - 插件不注册任何 slot、不写 systemPrompt、不自动发送提示词或上线通知；只有模型显式调用上述工具才会产生动作。
 
