@@ -6,3 +6,4 @@ Thumbs.db
 .idea/
 coverage/
 dist/
+__pycache__/

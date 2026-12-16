@@ -29,6 +29,7 @@ const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 const REORDER_TOOL = 'session_comm_reorder_session';
 const DETACH_TOOL = 'session_comm_detach_session';
+const INTERRUPT_TOOL = 'session_comm_interrupt';
 
 /** Shared routing convention embedded in every tool description. */
 const SELECTION_RULE =
@@ -636,6 +637,7 @@ function formatSessionList(value) {
 function formatSendResult(value) {
   const parts = [`已注入到「${value.label}」（session=${value.sessionId}），模式 queue`];
   if (value.taskFamily) parts.push('任务族=' + value.taskFamily);
+  if (value.interrupted === true) parts.push('已先打断目标会话旧 turn 并清空排队项');
   if (value.created) parts.push('目标会话由本次调用新建');
   if (value.withContext) parts.push('并附带调用方会话的只读上下文快照');
   if (value.taskId) parts.push('taskId=' + value.taskId);
@@ -695,6 +697,112 @@ async function confirmTurnStarted(controller, sessionId, beforeCursor, signal, t
   if (end) return { started: true, note: '目标会话的 turn 已结束（' + end.data.reason.kind + '）' };
   if (recent.some((event) => event.type === 'turn/start')) return { started: true, note: undefined };
   return { started: false, note: '未在 ' + Math.round(timeoutMs / 1000) + ' 秒内观察到 turn 启动（可能排队或延迟）' };
+}
+
+/** Small promise delay used while waiting for a cancelled turn to settle. */
+function sleepMs(milliseconds) {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, milliseconds));
+}
+
+/**
+ * Remove every pending inbox item from one Session using the official `updateQueue` Remote.
+ * Used only by `send({interrupt:true})` so the overriding message runs next instead of
+ * queueing behind stale instructions.
+ * @returns how many items were removed.
+ */
+async function removeQueuedItems(controller, sessionId, signal, queue) {
+  if (!controller || typeof controller.updateQueue !== 'function') return 0;
+  let removed = 0;
+  for (const item of queue) {
+    const itemId = item && (item.id || item.itemId);
+    if (!itemId) continue;
+    try {
+      await controller.updateQueue({ sessionId, itemId, action: { kind: 'remove' } });
+      removed += 1;
+    } catch (error) {
+      // already claimed/removed by the agent loop; nothing else to clean for this item
+    }
+  }
+  return removed;
+}
+
+/**
+ * Interrupt + clear: cancel the active turn via `sessionController.cancel` (official Remote,
+ * equivalent to the UI stop button) and drop remaining queued items via `updateQueue`, then
+ * wait until the Session is idle so a follow-up prompt starts a fresh turn immediately.
+ */
+async function interruptAndClear(controller, sessionId, signal, timeoutMs = 5000) {
+  const initial = await readSessionState(controller, sessionId, signal);
+  const initialRunning = !!(initial && initial.running === true);
+  const initialQueue = initial && Array.isArray(initial.queue) ? initial.queue : [];
+  if (!initialRunning && initialQueue.length === 0) {
+    return { interrupted: false, running: false, cleared: 0, timedOut: false };
+  }
+  let interrupted = false;
+  let cleared = 0;
+  let cancelPending = false;
+  let lastState = initial;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await readSessionState(controller, sessionId, signal);
+    lastState = state;
+    const running = !!(state && state.running === true);
+    const queue = state && Array.isArray(state.queue) ? state.queue : [];
+    if (running && !cancelPending) {
+      try {
+        await controller.cancel({ sessionId });
+        cancelPending = true;
+        interrupted = true;
+      } catch (error) {
+        if (/not-found/i.test(String(error && error.message))) {
+          return { interrupted: false, running: false, cleared, timedOut: false };
+        }
+        throw toolError('interrupt-failed', '取消目标会话当前 turn 失败：' + (error && error.message ? error.message : String(error)));
+      }
+    }
+    if (queue.length > 0) cleared += await removeQueuedItems(controller, sessionId, signal, queue);
+    const after = await readSessionState(controller, sessionId, signal);
+    lastState = after;
+    const stillRunning = !!(after && after.running === true);
+    const stillQueued = after && Array.isArray(after.queue) ? after.queue : [];
+    if (!stillRunning && stillQueued.length === 0) {
+      return { interrupted: interrupted || cleared > 0, running: false, cleared, timedOut: false };
+    }
+    // A queued item may have opened a new turn before it could be removed: cancel again.
+    if (stillRunning) cancelPending = false;
+    await sleepMs(120);
+  }
+  return { interrupted: interrupted || cleared > 0, running: !!(lastState && lastState.running), cleared, timedOut: true };
+}
+
+/**
+ * Interrupt-only: cancel the active turn once via `sessionController.cancel` (keeps queued
+ * inbox work, matching the UI stop button) and wait briefly for the Session to settle.
+ */
+async function interruptRunningTurn(controller, sessionId, signal, timeoutMs = 3000) {
+  const initial = await readSessionState(controller, sessionId, signal);
+  if (!initial || initial.running !== true) return { interrupted: false, running: false, note: undefined };
+  try {
+    await controller.cancel({ sessionId });
+  } catch (error) {
+    if (/not-found/i.test(String(error && error.message))) {
+      return { interrupted: false, running: false, note: '会话未附着 live agent（当前未运行）' };
+    }
+    throw toolError('interrupt-failed', '取消目标会话当前 turn 失败：' + (error && error.message ? error.message : String(error)));
+  }
+  const deadline = Date.now() + timeoutMs;
+  let state = initial;
+  while (Date.now() < deadline) {
+    state = await readSessionState(controller, sessionId, signal);
+    if (!state || state.running !== true) return { interrupted: true, running: false, note: undefined };
+    await sleepMs(120);
+  }
+  const running = !!(state && state.running === true);
+  return {
+    interrupted: true,
+    running,
+    note: running ? '已请求取消，但会话仍在运行（可能有排队消息已开始新 turn）' : undefined,
+  };
 }
 
 /**
@@ -956,7 +1064,7 @@ function sendToolDefinition(ctx) {
     name: SEND_TOOL,
     description:
       '把一条消息注入到指定会话并让它执行。目标三选一：① taskFamily（任务族映射，推荐：先按任务族路由，不存在则自动 ensure 专用会话）；② session（sessionId 或唯一「工作区 / 标题」）；③ workspace | cwd + title（配合 create_if_missing 时先 ensure）。存储缺失的会话直接拒绝（session-storage-missing），不会 accepted 后无回执。' +
-      '支持 taskId 透传（自动把来源会话与 taskId 附在消息末尾）；默认拒绝空白/归档/subagent 会话，并确认目标 turn 真的启动。' +
+      '支持 taskId 透传（自动把来源会话与 taskId 附在消息末尾）；默认拒绝空白/归档/subagent 会话，并确认目标 turn 真的启动。interrupt:true 时发送前先 cancel 目标当前 turn 并清空排队项（覆盖指令）。' +
       SELECTION_RULE,
     parameters: {
       type: 'object',
@@ -1008,6 +1116,10 @@ function sendToolDefinition(ctx) {
           type: 'boolean',
           description: '可选：是否在返回前确认目标会话的 turn 真的启动（默认 true，最多等约 3 秒）。关闭则 fire-and-forget。',
         },
+        interrupt: {
+          type: 'boolean',
+          description: '可选：发送前若目标会话正在运行（或有排队消息），先用官方 cancel 打断当前 turn 并清空排队项，再注入本条消息（覆盖指令、避免排队）；不能对调用方自己所在会话使用。默认 false。',
+        },
       },
     },
     output: {
@@ -1025,6 +1137,7 @@ function sendToolDefinition(ctx) {
           withContext: { type: 'boolean' },
           started: { type: 'boolean' },
           turnStarted: { type: 'boolean' },
+          interrupted: { type: 'boolean' },
           originSessionId: { type: 'string' },
           taskId: { type: 'string' },
           note: { type: 'string' },
@@ -1218,6 +1331,17 @@ function sendToolDefinition(ctx) {
         content: [{ type: 'text', text }],
       };
       const cancel = cancelSignalOf(exec.signal);
+      let interrupted;
+      if (input.interrupt === true) {
+        if (String(target.sessionId) === callerId) {
+          throw toolError('self-protected', '不能对调用方自己所在会话使用 interrupt（会打断当前正在执行的工具调用）');
+        }
+        const outcome = await interruptAndClear(controller, target.sessionId, cancel, 5000);
+        if (outcome.timedOut) {
+          throw toolError('interrupt-failed', '无法在 5 秒内打断目标会话当前 turn（running=' + String(outcome.running) + '）；未注入新消息');
+        }
+        interrupted = outcome.interrupted;
+      }
       const before = await readSessionState(controller, target.sessionId, cancel);
       const beforeCursor = before && typeof before.cursor === 'number' ? before.cursor : undefined;
       // `sessionController.prompt(request, signal)` requires a real AbortSignal; its second
@@ -1251,6 +1375,7 @@ function sendToolDefinition(ctx) {
         started,
         turnStarted: started,
         ...(taskFamily === undefined ? {} : { taskFamily }),
+        ...(input.interrupt === true ? { interrupted: interrupted === true } : {}),
         originSessionId: callerId,
         ...(taskId.length > 0 ? { taskId } : {}),
         ...(note === undefined ? {} : { note }),
@@ -2352,6 +2477,87 @@ function detachToolDefinition(ctx) {
   };
 }
 
+/** Format one interrupt result. */
+function formatInterruptResult(value) {
+  if (value.interrupted) {
+    return (
+      '已打断会话「' +
+      value.label +
+      '」正在运行的 turn（当前 running=' +
+      String(value.running) +
+      '）' +
+      (value.note ? '；' + value.note : '') +
+      (value.reason ? '；reason=' + value.reason : '') +
+      '。'
+    );
+  }
+  return '会话「' + value.label + '」当前未在运行（无需打断）' + (value.note ? '；' + value.note : '') + '。';
+}
+
+/**
+ * Interrupt-tool definition: cancel the target Session's running turn via the official
+ * `sessionController.cancel` Remote (same effect as the UI stop button).
+ * @param ctx - Host context.
+ * @returns registry-ready ToolDefinition.
+ */
+function interruptToolDefinition(ctx) {
+  return {
+    name: INTERRUPT_TOOL,
+    description:
+      '立即打断目标会话正在运行的 turn（等价 UI 停止按钮：走官方 sessionController.cancel；保留会话、已有上下文与排队消息，不删除/不归档）。{session,reason?}；session 可传 sessionId 或唯一「工作区 / 标题」；不能打断调用方自己所在会话。返回 {sessionId,label,running,interrupted,note?,reason?}；空闲时 interrupted:false。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['session'],
+      properties: {
+        session: { type: 'string', description: '目标会话：sessionId，或唯一「工作区 / 标题」/会话标题。' },
+        reason: { type: 'string', description: '可选：打断原因（仅回传/记录在返回中，DSH cancel 接口不接受自定义原因）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sessionId: { type: 'string' },
+          label: { type: 'string' },
+          running: { type: 'boolean' },
+          interrupted: { type: 'boolean' },
+          note: { type: 'string' },
+          reason: { type: 'string' },
+        },
+      },
+      render: (_args, value) => textBlock(formatInterruptResult(value)),
+    },
+    async execute(args, exec) {
+      const input = argumentObject(args);
+      const sessionArg = typeof input.session === 'string' ? input.session.trim() : '';
+      if (!sessionArg) throw toolError('session-required', 'session 参数必填：sessionId 或唯一「工作区 / 标题」');
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+      const controller = ctx.get('sessionController');
+      if (!controller || typeof controller.cancel !== 'function' || typeof controller.list !== 'function') {
+        throw toolError('session-remote-unavailable', 'Session Remote 不可用，无法打断会话');
+      }
+      const catalog = await readSessionCatalog(ctx, exec.signal);
+      const target = resolveCleanupTarget(catalog.rows, sessionArg);
+      if (target === undefined) throw toolError('session-not-found', '找不到会话「' + sessionArg + '」；先用 ' + LIST_TOOL + ' 查看可用会话');
+      const callerId = sessionIdOf(exec.agent);
+      if (target.sessionId === callerId) {
+        throw toolError('self-protected', '不能打断调用方自己所在会话（会打断当前正在执行的工具调用）');
+      }
+      const outcome = await interruptRunningTurn(controller, target.sessionId, cancelSignalOf(exec.signal), 3000);
+      return {
+        sessionId: target.sessionId,
+        label: target.label,
+        running: outcome.running === true,
+        interrupted: outcome.interrupted === true,
+        ...(outcome.note === undefined ? {} : { note: outcome.note }),
+        ...(reason.length > 0 ? { reason } : {}),
+      };
+    },
+  };
+}
+
 /** Register all tools in the current (global or agent-scoped) context. */
 function registerToolDefinitions(ctx) {
   return [
@@ -2366,6 +2572,7 @@ function registerToolDefinitions(ctx) {
     ctx.tools.register(workspaceDeleteToolDefinition(ctx)),
     ctx.tools.register(reorderToolDefinition(ctx)),
     ctx.tools.register(detachToolDefinition(ctx)),
+    ctx.tools.register(interruptToolDefinition(ctx)),
   ];
 }
 
@@ -2429,6 +2636,7 @@ export function apply(ctx) {
         workspaceDeleteToolDefinition(ctx),
         reorderToolDefinition(ctx),
         detachToolDefinition(ctx),
+        interruptToolDefinition(ctx),
       ]) {
         disposers.push(agentCtx.tools.register(tool));
       }
@@ -2480,6 +2688,7 @@ export function apply(ctx) {
       workspaceDeleteToolDefinition(ctx),
       reorderToolDefinition(ctx),
       detachToolDefinition(ctx),
+      interruptToolDefinition(ctx),
     ]) {
       disposers.push(ctx.tools.register(tool, { when: (context) => isEnabled(context.agent) }));
     }

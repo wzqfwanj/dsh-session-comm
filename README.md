@@ -15,13 +15,14 @@ plugin_manager install_bundle <本目录或仓库>
 - 工具默认对 **root 会话开启**、对 subagent 会话关闭；可用 `/sessioncomm off` 关闭、`/sessioncomm on` 重新开启，`/sessioncomm status` 查看状态（按 sessionId 持久化到 `$DSH_HOME/session-comm/tools-enabled.json`）。
 - v1.7.3 起不再有 Client 半（输入框按钮/面板/提示词注入等已移除），安装后无需刷新页面，也没有额外 UI hook。
 
-## 工具（11 个）
+## 工具（12 个）
 
 | 工具 | 一句话说明 |
 |---|---|
 | `session_comm_list` | 分页/过滤本机会话（工作区、标题、cwd、任务族、空白/归档/可注入、storage 缺失），返回 sessionId 供其它工具使用。 |
 | `session_comm_ensure` | 在指定工作区/目录按标题 find-or-create 并锁定标题；同名并发只建一个，存储缺失的候选默认拒绝（`on_missing:"create"` 可新建）。 |
-| `session_comm_send` | 把一条消息注入指定会话（session / 工作区+标题 / taskFamily 三选一），queue 注入并确认 turn 启动，`taskId` 透传来源。 |
+| `session_comm_send` | 把一条消息注入指定会话（session / 工作区+标题 / taskFamily 三选一），queue 注入并确认 turn 启动，`taskId` 透传来源；`interrupt:true` 发送前先打断旧 turn 并清空排队项（覆盖指令）。 |
+| `session_comm_interrupt` | 立即打断目标会话正在运行的 turn（官方 `sessionController.cancel`，等价 UI 停止；保留上下文与排队消息，不删除/归档）；空闲返回 `interrupted:false`。 |
 | `session_comm_delete` | 归档或永久删除会话；默认 archive 可恢复，delete 需 `confirm:true`，先归档并写 tombstone/审计。 |
 | `session_comm_rename` | 只改会话标题，走官方 `sessionController.rename`，冷会话自动 resume。 |
 | `session_comm_fork` | 从源会话 fork 出新会话并立即重命名，旧会话不变。 |

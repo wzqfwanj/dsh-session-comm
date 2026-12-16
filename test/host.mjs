@@ -26,6 +26,7 @@ const WORKSPACE_RENAME_TOOL = 'session_comm_workspace_rename';
 const WORKSPACE_DELETE_TOOL = 'session_comm_workspace_delete';
 const REORDER_TOOL = 'session_comm_reorder_session';
 const DETACH_TOOL = 'session_comm_detach_session';
+const INTERRUPT_TOOL = 'session_comm_interrupt';
 
 /** Minimal structural validation of the declared tool output schema. */
 function validateAgainstSchema(schema, value, path = 'value') {
@@ -81,6 +82,8 @@ function createHost(options = {}) {
   const sessionEvents = { records: [] };
   const createCalls = [];
   const renameCalls = [];
+  const cancelCalls = [];
+  const queueRemoved = [];
   let forkCounter = 0;
   let workspaceCounter = 0;
   const archivedSessionIds = ['arch1'];
@@ -148,11 +151,21 @@ function createHost(options = {}) {
       list: async () => ({ items: catalogItems }),
       prompt: async (request, signal) => {
         promptCalls.push({ request, signal });
+        if (sessionState.autoStartOnPrompt === true) sessionState.running = true;
         return { accepted: true };
       },
       state: async () => sessionState,
       events: async () => sessionEvents,
-      cancel: async () => ({ accepted: true }),
+      cancel: async ({ sessionId }) => {
+        cancelCalls.push(sessionId);
+        sessionState.running = false;
+        return { accepted: true };
+      },
+      updateQueue: async ({ itemId }) => {
+        queueRemoved.push(itemId);
+        if (Array.isArray(sessionState.queue)) sessionState.queue = sessionState.queue.filter((item) => item.id !== itemId);
+        return { accepted: true };
+      },
       wait: async () => ({ reason: 'idle', state: sessionState }),
       sessionState,
       sessionEvents,
@@ -294,6 +307,7 @@ function createHost(options = {}) {
   const workspaceDeleteTool = tools.find((entry) => entry.definition.name === WORKSPACE_DELETE_TOOL);
   const reorderTool = tools.find((entry) => entry.definition.name === REORDER_TOOL);
   const detachTool = tools.find((entry) => entry.definition.name === DETACH_TOOL);
+  const interruptTool = tools.find((entry) => entry.definition.name === INTERRUPT_TOOL);
   return {
     ctx,
     tools,
@@ -311,6 +325,7 @@ function createHost(options = {}) {
     workspaceDeleteTool,
     reorderTool,
     detachTool,
+    interruptTool,
     listeners,
     emit,
     liveAgents,
@@ -319,6 +334,8 @@ function createHost(options = {}) {
     scopedDisposed,
     createCalls,
     renameCalls,
+    cancelCalls,
+    queueRemoved,
     workspaces,
   };
 }
@@ -328,7 +345,7 @@ assert.ok(inject.includes('tools') && inject.includes('commands'), 'host injects
 const host = createHost();
 assert.deepEqual(
   host.tools.map((entry) => entry.definition.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL, INTERRUPT_TOOL].sort(),
   'all Session tools registered',
 );
 assert.equal(typeof host.listTool.options.when, 'function', 'tools are step-gated');
@@ -377,21 +394,21 @@ host.commands[0].handler({ agent: subAgent, rawInput: 'off' });
 const startupHost = createHost({ agentIds: ['s1'] });
 assert.deepEqual(
   startupHost.scopedRegistered.map((entry) => entry.sessionId + ':' + entry.name).sort(),
-  ['s1:session_comm_delete', 's1:session_comm_detach_session', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_reorder_session', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
+  ['s1:session_comm_delete', 's1:session_comm_detach_session', 's1:session_comm_ensure', 's1:session_comm_fork', 's1:session_comm_interrupt', 's1:session_comm_list', 's1:session_comm_rename', 's1:session_comm_reorder_session', 's1:session_comm_send', 's1:session_comm_workspace_create', 's1:session_comm_workspace_delete', 's1:session_comm_workspace_rename'],
   'plugin load installs scoped tools for a default-on live agent',
 );
 
 // Toggling off/on a live agent refreshes its scoped tools immediately.
 const scopedHost = createHost({ agentIds: ['s2'] });
 const liveS2 = scopedHost.liveAgents.find((value) => String(value.id) === 's2');
-assert.equal(scopedHost.scopedRegistered.length, 11, 'default-on live agent gets scoped tools at load');
+assert.equal(scopedHost.scopedRegistered.length, 12, 'default-on live agent gets scoped tools at load');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
-assert.equal(scopedHost.scopedDisposed.length, 11, 'turning the switch off removes the scoped tools');
+assert.equal(scopedHost.scopedDisposed.length, 12, 'turning the switch off removes the scoped tools');
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'on' });
-assert.equal(scopedHost.scopedRegistered.length, 22, 'turning the switch on re-registers the scoped tools');
+assert.equal(scopedHost.scopedRegistered.length, 24, 'turning the switch on re-registers the scoped tools');
 assert.deepEqual(
-  scopedHost.scopedRegistered.slice(-11).map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
+  scopedHost.scopedRegistered.slice(-12).map((entry) => entry.name).sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL, INTERRUPT_TOOL].sort(),
 );
 scopedHost.commands[0].handler({ agent: liveS2, rawInput: 'off' });
 
@@ -402,11 +419,11 @@ lateHost.liveAgents.push(lateAgent);
 lateHost.emit('agent/created', { agent: lateAgent });
 assert.deepEqual(
   lateHost.scopedRegistered.filter((entry) => entry.sessionId === 's3').map((entry) => entry.name).sort(),
-  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL].sort(),
+  [LIST_TOOL, ENSURE_TOOL, SEND_TOOL, DELETE_TOOL, RENAME_TOOL, FORK_TOOL, WORKSPACE_TOOL, WORKSPACE_RENAME_TOOL, WORKSPACE_DELETE_TOOL, REORDER_TOOL, DETACH_TOOL, INTERRUPT_TOOL].sort(),
   'agent/created installs scoped tools for a default-on Session',
 );
 lateHost.emit('agent/disposed', { agent: lateAgent });
-assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 11, 'agent disposal removes scoped tools');
+assert.equal(lateHost.scopedDisposed.filter((entry) => entry.sessionId === 's3').length, 12, 'agent disposal removes scoped tools');
 
 const exec = { agent, signal: new AbortController().signal };
 
@@ -1048,6 +1065,58 @@ assert.equal(deletedMember.results[0].ok, true);
 assert.equal(host.workspaces.find((workspace) => workspace.id === 'w-order').sessionIds.includes('mem1'), false, 'delete detaches the member from its Workspace');
 const detachedDeleted = await host.detachTool.definition.execute({ workspace: '排序测试', session: 'mem1' }, exec);
 assert.equal(detachedDeleted.detached, false, 'deleting then detaching is idempotent');
+
+// --- interrupt tool / send interrupt:true ----------------------------------
+const sc = host.services.sessionController;
+const sessionState = sc.sessionState;
+sessionState.running = false;
+sessionState.queue = null;
+host.cancelCalls.length = 0;
+const idleInterrupt = await host.interruptTool.definition.execute({ session: 's2' }, exec);
+assert.equal(idleInterrupt.interrupted, false, 'idle Session reports not interrupted');
+assert.equal(idleInterrupt.running, false);
+assert.equal(host.cancelCalls.length, 0, 'idle Session never calls cancel');
+assert.deepEqual(validateAgainstSchema(host.interruptTool.definition.output.schema, idleInterrupt), [], 'interrupt output matches its declared schema');
+
+sessionState.running = true;
+host.cancelCalls.length = 0;
+const runningInterrupt = await host.interruptTool.definition.execute({ session: 's2', reason: '覆盖指令' }, exec);
+assert.equal(runningInterrupt.interrupted, true, 'running Session is interrupted');
+assert.equal(runningInterrupt.running, false);
+assert.equal(runningInterrupt.reason, '覆盖指令');
+assert.deepEqual(host.cancelCalls, ['s2'], 'interrupt calls sessionController.cancel');
+assert.deepEqual(validateAgainstSchema(host.interruptTool.definition.output.schema, runningInterrupt), []);
+
+await assert.rejects(() => host.interruptTool.definition.execute({ session: 's1' }, exec), /self-protected/, 'interrupt refuses the caller Session');
+await assert.rejects(() => host.interruptTool.definition.execute({ session: '不存在的会话', reason: 'x' }, exec), /session-not-found/);
+
+sessionState.running = true;
+sessionState.queue = [{ id: 'q1', placement: 'queued', content: [] }];
+sessionState.autoStartOnPrompt = true;
+host.cancelCalls.length = 0;
+host.queueRemoved.length = 0;
+host.promptCalls.length = 0;
+const overridden = await host.sendTool.definition.execute({ session: 's2', message: '覆盖指令', interrupt: true }, exec);
+assert.equal(overridden.interrupted, true, 'send interrupt reports that it cancelled the old turn');
+assert.equal(overridden.started, true);
+assert.ok(host.cancelCalls.includes('s2'), 'send interrupt calls cancel');
+assert.deepEqual(host.queueRemoved, ['q1'], 'send interrupt clears queued items');
+assert.equal(host.promptCalls.at(-1).request.content[0].text, '覆盖指令');
+assert.deepEqual(validateAgainstSchema(host.sendTool.definition.output.schema, overridden), [], 'send interrupt output matches its declared schema');
+
+sessionState.running = false;
+sessionState.queue = null;
+host.cancelCalls.length = 0;
+host.promptCalls.length = 0;
+const noInterrupt = await host.sendTool.definition.execute({ session: 's2', message: '空闲注入', interrupt: true }, exec);
+assert.equal(noInterrupt.interrupted, false, 'send interrupt on an idle Session does not cancel');
+assert.equal(host.cancelCalls.length, 0);
+sessionState.autoStartOnPrompt = false;
+await assert.rejects(
+  () => host.sendTool.definition.execute({ session: 's1', message: 'x', interrupt: true }, exec),
+  /self-protected/,
+  'send interrupt refuses the caller Session',
+);
 
 // switch back off: tools hidden again that instance
 host.commands[0].handler({ agent, rawInput: 'off' });
